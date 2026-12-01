@@ -455,8 +455,8 @@
                                 <Grid>
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="{DynamicResource Ag.FiveHourLabel}" FontSize="12" FontWeight="SemiBold" Foreground="#1E293B" VerticalAlignment="Center"/>
-                                        <Border Background="#F1F5F9" CornerRadius="4.5" Padding="6,1.5" Margin="7,0,0,0" VerticalAlignment="Center">
-                                            <TextBlock x:Name="Gem5hResetText" Text="—" FontSize="10.5" Foreground="#475569"/>
+                                        <Border Background="#F1F5F9" CornerRadius="4.5" Padding="6,1.5" Margin="7,0,8,0" VerticalAlignment="Center" MaxWidth="168">
+                                            <TextBlock x:Name="Gem5hResetText" Text="—" FontSize="10.5" Foreground="#475569" TextTrimming="CharacterEllipsis"/>
                                         </Border>
                                     </StackPanel>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
@@ -516,8 +516,8 @@
                                 <Grid>
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="{DynamicResource Ag.FiveHourLabel}" FontSize="12" FontWeight="SemiBold" Foreground="#1E293B" VerticalAlignment="Center"/>
-                                        <Border Background="#F1F5F9" CornerRadius="4.5" Padding="6,1.5" Margin="7,0,0,0" VerticalAlignment="Center">
-                                            <TextBlock x:Name="P35hResetText" Text="—" FontSize="10.5" Foreground="#475569"/>
+                                        <Border Background="#F1F5F9" CornerRadius="4.5" Padding="6,1.5" Margin="7,0,8,0" VerticalAlignment="Center" MaxWidth="168">
+                                            <TextBlock x:Name="P35hResetText" Text="—" FontSize="10.5" Foreground="#475569" TextTrimming="CharacterEllipsis"/>
                                         </Border>
                                     </StackPanel>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">

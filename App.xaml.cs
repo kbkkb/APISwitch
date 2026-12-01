@@ -103,8 +103,14 @@ public partial class App : System.Windows.Application
         }
     }
 
+    internal static bool IsHeadlessDiagnosticMode { get; private set; }
+    internal static bool IsSessionShuttingDown { get; private set; }
+
     protected override async void OnStartup(StartupEventArgs e)
     {
+        IsHeadlessDiagnosticMode = e.Args.Any(a => a.StartsWith("--", StringComparison.Ordinal) && a != "--selftest");
+        SessionEnding += (_, _) => IsSessionShuttingDown = true;
+        Exit += (_, _) => IsSessionShuttingDown = true;
         LogStartup($"OnStartup start, args=[{string.Join(" ", e.Args)}]");
         // 语言字典需在任何 UI / 诊断路径之前就绪（selftest / render-test 同样需要本地化文本）
         I18nService.Initialize();

@@ -33,6 +33,7 @@ if (Test-Path $stageDir) {
 Write-Host "`n🔨 正在编译生成多文件发布版本 (Framework-Dependent)..." -ForegroundColor Yellow
 dotnet publish "$root\APISwitch.csproj" -c Release -r win-x64 --self-contained false `
     -p:PublishSingleFile=false `
+    -p:OutputPath="$root\obj\build_tmp\" `
     -o $stageDir
 
 if ($LASTEXITCODE -ne 0) {
@@ -41,13 +42,24 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if (Test-Path $publishDir) {
-    Get-ChildItem -Path $publishDir -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force
+    Get-ChildItem -Path $publishDir -Filter "*.old_*" -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    foreach ($existing in Get-ChildItem -Path $publishDir -File -Force -ErrorAction SilentlyContinue) {
+        try {
+            Remove-Item -LiteralPath $existing.FullName -Force -ErrorAction Stop
+        } catch {
+            $bakName = "$($existing.Name).old_$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+            Rename-Item -LiteralPath $existing.FullName -NewName $bakName -Force -ErrorAction SilentlyContinue
+        }
+    }
     Get-ChildItem -Path $publishDir -Directory -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 } else {
     New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
 }
 Copy-Item -Path "$stageDir\*" -Destination $publishDir -Recurse -Force
 Remove-Item -Path $stageDir -Recurse -Force
+if (Test-Path "$root\obj\verify_out") {
+    Remove-Item -Path "$root\obj\verify_out" -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 $mainExe = "$publishDir\APISwitch.exe"
 if (-not (Test-Path $mainExe)) {
@@ -60,7 +72,7 @@ $portableZip = "$releaseDir\APISwitch-v$version-win-x64.zip"
 
 Write-Host "`n📁 正在准备便携包..." -ForegroundColor Yellow
 if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
-$binFiles = Get-ChildItem -Path $publishDir -File | Select-Object -ExpandProperty FullName
+$binFiles = Get-ChildItem -Path $publishDir -File | Where-Object { $_.Name -notlike '*.old_*' } | Select-Object -ExpandProperty FullName
 Compress-Archive -Path $binFiles -DestinationPath $portableZip -Force
 Write-Host "✔ 便携压缩包已生成: $portableZip ($([Math]::Round((Get-Item $portableZip).Length / 1MB, 1)) MB)" -ForegroundColor Green
 

@@ -218,8 +218,13 @@
     <sys:String x:Key="Ag.BatchCancelBtn">Cancel Batch</sys:String>
     <sys:String x:Key="Ag.BatchActivateTip">Activate account quotas with anti-risk-control strategy (real fingerprint + humanized delays)</sys:String>
     <sys:String x:Key="Ag.LaunchIdeBtn">Launch IDE</sys:String>
-    <sys:String x:Key="Ag.ImportToolsBtn">Import from Tools</sys:String>
-    <sys:String x:Key="Ag.ImportToolsTip">Import all history accounts ＆ quotas from Antigravity Tools</sys:String>
+    <sys:String x:Key="Ag.ImportToolsBtn">Import</sys:String>
+    <sys:String x:Key="Ag.ImportToolsTip">Import accounts from an exported JSON backup file or local Antigravity Tools</sys:String>
+    <sys:String x:Key="Ag.ExportJsonBtn">Export JSON</sys:String>
+    <sys:String x:Key="Ag.ExportJsonTip">Export all account credentials to a portable JSON file (compatible with APISwitch and Antigravity Tools on other devices)</sys:String>
+    <sys:String x:Key="Ag.ImportFromFileMenu">📄 Import from JSON file…</sys:String>
+    <sys:String x:Key="Ag.ImportFromToolsMenu">🛠 Import from local Antigravity Tools</sys:String>
+    <sys:String x:Key="Ag.ExportSingleMenu">📤 Export this account as JSON…</sys:String>
     <sys:String x:Key="Ag.RefreshTip">Silently refresh all accounts' latest quotas ＆ status</sys:String>
     <sys:String x:Key="Ag.AutoRestartCheck">Auto-restart IDE after switching</sys:String>
     <sys:String x:Key="Ag.SwitchBtn">Switch</sys:String>
@@ -238,8 +243,8 @@
     <sys:String x:Key="Ag.ArgonSharedWithGemini">Shared with Gemini</sys:String>
     <sys:String x:Key="Ag.ArgonNotAvailable">No separate quota</sys:String>
     <sys:String x:Key="Ag.EmptyTitle">No archived accounts yet</sys:String>
-    <sys:String x:Key="Ag.EmptyDesc">Import accounts from Antigravity Tools, or log in a new Google account on the web</sys:String>
-    <sys:String x:Key="Ag.EmptyImport">📥 Import from Tools</sys:String>
+    <sys:String x:Key="Ag.EmptyDesc">Import a backed-up account JSON file, or log in a new Google account on the web</sys:String>
+    <sys:String x:Key="Ag.EmptyImport">📥 Import JSON</sys:String>
     <sys:String x:Key="Ag.EmptyLogin">🌐 Log in a new account</sys:String>
 
     <!-- ==================== Codex / Claude / Desktop / OpenCode / Pi Tabs ==================== -->
@@ -276,10 +281,14 @@
     <sys:String x:Key="Msg.UnlistedEndpointFmt">Unlisted endpoint: {0}</sys:String>
     <sys:String x:Key="Msg.UnlistedGatewayFmt">Unlisted gateway: {0}</sys:String>
     <sys:String x:Key="Msg.UnlistedProviderFmt">Unlisted provider: {0}</sys:String>
-    <sys:String x:Key="Msg.AgImporting">Importing accounts ＆ quotas from Antigravity Tools…</sys:String>
+    <sys:String x:Key="Msg.AgImporting">Importing Antigravity accounts ＆ quotas…</sys:String>
     <sys:String x:Key="Msg.AgImportedFmt">Imported {0} accounts with latest quotas</sys:String>
     <sys:String x:Key="Msg.AgImportNone">No usable accounts found in Antigravity Tools</sys:String>
+    <sys:String x:Key="Msg.AgImportFileNone">No valid account credentials found in selected JSON file(s)</sys:String>
     <sys:String x:Key="Msg.AgImportFailFmt">Import error: {0}</sys:String>
+    <sys:String x:Key="Msg.AgExportEmpty">No archived accounts to export</sys:String>
+    <sys:String x:Key="Msg.AgExportedFmt">Exported {0} account(s) to {1}</sys:String>
+    <sys:String x:Key="Msg.AgExportFailFmt">Export failed: {0}</sys:String>
     <sys:String x:Key="Msg.AgLoginBusy">Opening browser for Google authorization…</sys:String>
     <sys:String x:Key="Msg.AgLoginOkFmt">Google account {0} authorized ＆ archived!</sys:String>
     <sys:String x:Key="Msg.AgLoginCanceled">Login canceled or timed out</sys:String>
@@ -884,7 +893,7 @@
     <sys:String x:Key="AgInsight.ColEstRemain">Est. Remaining</sys:String>
     <sys:String x:Key="AgInsight.ColResetTime">Exact Reset Time / Status</sys:String>
     <sys:String x:Key="AgInsight.BadgeMeasured">Calibrated</sys:String>
-    <sys:String x:Key="AgInsight.BadgeTierRef">Tier Prior</sys:String>
+    <sys:String x:Key="AgInsight.BadgeTierRef">Pending Data</sys:String>
     <sys:String x:Key="AgInsight.StandbyNotStarted">100% Standby (Timer Idle)</sys:String>
     <sys:String x:Key="AgInsight.PoolGem5h">Gemini · 5H Rolling</sys:String>
     <sys:String x:Key="AgInsight.PoolGemWeekly">Gemini · 7-Day Weekly</sys:String>
@@ -950,4 +959,9 @@
     <sys:String x:Key="Usage.TipMultiProvFmt">{0} (+{1} more)</sys:String>
     <sys:String x:Key="Usage.TipRowFootFmt">Fresh {0} · Cache {1} · Out {2}</sys:String>
     <sys:String x:Key="Usage.TipRowCostFmt">Row Cost {0}</sys:String>
+    <sys:String x:Key="Ag.BlockedByWeekly">Weekly Exhausted</sys:String>
+    <sys:String x:Key="Ag.BlockedByWeeklyTipFmt">Weekly base quota is exhausted; 5H dynamic limit is capped at 0% until weekly reset ({0})</sys:String>
+    <sys:String x:Key="Ag.BlockedByWeeklyNoTimeTip">Weekly base quota is exhausted; 5H dynamic limit is capped at 0%</sys:String>
+    <sys:String x:Key="AgInsight.PoolBlockedByWeeklyFmt">Weekly 0% · {0}</sys:String>
+    <sys:String x:Key="AgInsight.PoolBlockedByWeeklyNoTime">Weekly 0%</sys:String>
 </ResourceDictionary>

@@ -734,6 +734,305 @@ public partial class App
                 sb.AppendLine("ag_tier_flapping_probe_err=" + ex.Message);
             }
 
+            // Antigravity Proto3 0.0 省略解析、空桶防伪装与跨端点防闪跳/防回跳回归探测
+            try
+            {
+                var tNow = DateTime.UtcNow;
+
+                // Test 1: Proto3 省略 remainingFraction(=0.0) 且含未来有效 resetTime 时必须解析为 0.0(0%)，绝不可默认 1.0(100%)；
+                //         若 remainingFraction 与 resetTime 同时缺失则视作桶缺席，不覆盖已有活跃值
+                var pProto = new Models.Profile
+                {
+                    Email = "proto-zero@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    Plan = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    Quota3p5hFraction = 0.42,
+                    Quota3p5hResetTime = tNow.AddHours(2).ToString("O")
+                };
+                var protoSummaryJson = "{\"groups\":[" +
+                    "{\"displayName\":\"Gemini Models\",\"buckets\":[" +
+                        "{\"bucketId\":\"gemini-5h\",\"window\":\"5h\",\"resetTime\":\"" + tNow.AddHours(3).ToString("O") + "\"}," +
+                        "{\"bucketId\":\"gemini-weekly\",\"window\":\"weekly\",\"resetTime\":\"" + tNow.AddDays(2).ToString("O") + "\"}" +
+                    "]}," +
+                    "{\"displayName\":\"Claude and GPT models\",\"buckets\":[" +
+                        "{\"bucketId\":\"3p-5h\",\"window\":\"5h\"}," +
+                        "{\"bucketId\":\"3p-weekly\",\"window\":\"weekly\",\"remainingFraction\":0.50,\"resetTime\":\"" + tNow.AddDays(3).ToString("O") + "\"}" +
+                    "]}" +
+                "]}";
+                AgQuotaService.ParseQuotaSummary(pProto, protoSummaryJson, tNow);
+
+                var pProtoModelsHost = new Models.Profile { SubscriptionTier = "Google AI Pro" };
+                var protoModelsJson = "{\"models\":{" +
+                    "\"gemini-4-neon\":{\"displayName\":\"Gemini 4 Neon\",\"quotaInfo\":{\"resetTime\":\"" + tNow.AddDays(2).ToString("O") + "\"}}," +
+                    "\"tab_autocomplete\":{\"displayName\":\"Tab\",\"quotaInfo\":{}}" +
+                "}}";
+                var parsedModels = AgQuotaService.ParseAvailableModelsJson(pProtoModelsHost, protoModelsJson, tNow, out _);
+                var neonZeroModel = parsedModels.FirstOrDefault(m => m.ModelId == "gemini-4-neon");
+                var tabNullModel = parsedModels.FirstOrDefault(m => m.ModelId == "tab_autocomplete");
+
+                var pToolsProto = new Models.Profile { SubscriptionTier = "Google AI Pro" };
+                var toolsProtoJson = "{\"quota\":{\"subscription_tier\":\"Google AI Pro\",\"quota_groups\":[{\"display_name\":\"Gemini Models\",\"buckets\":[{\"bucket_id\":\"gemini-weekly\",\"window\":\"weekly\",\"reset_time\":\"" + tNow.AddDays(2).ToString("O") + "\"}]}]}}";
+                AgToolsService.ParseDetailJson(pToolsProto, toolsProtoJson, tNow);
+
+                bool protoZeroOk =
+                    pProto.Quota5hFraction.HasValue && Math.Abs(pProto.Quota5hFraction.Value) < 1e-6 &&
+                    pProto.QuotaWeeklyFraction.HasValue && Math.Abs(pProto.QuotaWeeklyFraction.Value) < 1e-6 &&
+                    pProto.Quota5hPercentText == "0%" &&
+                    pProto.QuotaWeeklyPercentText == "0%" &&
+                    pProto.Quota3p5hFraction.HasValue && Math.Abs(pProto.Quota3p5hFraction.Value - 0.42) < 1e-6 &&
+                    neonZeroModel != null && neonZeroModel.RemainingFraction.HasValue && Math.Abs(neonZeroModel.RemainingFraction.Value) < 1e-6 &&
+                    tabNullModel != null && !tabNullModel.RemainingFraction.HasValue &&
+                    pToolsProto.QuotaWeeklyFraction.HasValue && Math.Abs(pToolsProto.QuotaWeeklyFraction.Value) < 1e-6;
+
+                // Pro 账号空分数防伪装：Quota*Fraction == null 时绝不可伪装成 "100%" 或 100.0 满进度条
+                var pNullPro = new Models.Profile
+                {
+                    Email = "null-pro@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    Plan = "Google AI Pro",
+                    IsPaidSubscription = true
+                };
+                bool nullUiNoMasqueradeOk =
+                    pNullPro.Quota5hPercentText == "—" &&
+                    pNullPro.Quota3p5hPercentText == "—" &&
+                    Math.Abs(pNullPro.Quota5hPercentValue) < 1e-6 &&
+                    Math.Abs(pNullPro.Quota3p5hPercentValue) < 1e-6 &&
+                    Math.Abs(pNullPro.QuotaWeeklyPercentValue) < 1e-6 &&
+                    Math.Abs(pNullPro.Quota3pWeeklyPercentValue) < 1e-6;
+
+                // Test 2 (11:27:47 线上单端毛刺复现)：prev 为 wk=0.112 @ +2d, 5h=0.968 @ +5h；
+                // Summary 毛刺返回 wk=1.0 @ +7d（且漏掉 5h），而同轮 fetchAvailableModels 仍报告 0.11 -> 拒绝闪跳 100%，保持 wk≈0.11 与 5h=0.968
+                var prev1127 = new Models.Profile
+                {
+                    Email = "glitch1127@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    Plan = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddSeconds(-45),
+                    QuotaWeeklyFraction = 0.112,
+                    QuotaWeeklyResetTime = tNow.AddDays(2).ToString("O"),
+                    Quota5hFraction = 0.968,
+                    Quota5hResetTime = tNow.AddHours(5).ToString("O"),
+                    Quota3pWeeklyFraction = 0.506,
+                    Quota3pWeeklyResetTime = tNow.AddDays(2).ToString("O"),
+                    Quota3p5hFraction = 0.021,
+                    Quota3p5hResetTime = tNow.AddHours(4).ToString("O")
+                };
+                var cand1127 = AgQuotaService.CloneQuotaSnapshot(prev1127);
+                var glitchSummary1127 = "{\"groups\":[" +
+                    "{\"displayName\":\"Gemini Models\",\"buckets\":[{\"bucketId\":\"gemini-weekly\",\"window\":\"weekly\",\"remainingFraction\":1.0,\"resetTime\":\"" + tNow.AddDays(7).ToString("O") + "\"}]}," +
+                    "{\"displayName\":\"Claude and GPT models\",\"buckets\":[{\"bucketId\":\"3p-5h\",\"window\":\"5h\",\"remainingFraction\":0.021,\"resetTime\":\"" + tNow.AddHours(4).ToString("O") + "\"},{\"bucketId\":\"3p-weekly\",\"window\":\"weekly\",\"remainingFraction\":0.506,\"resetTime\":\"" + tNow.AddDays(2).ToString("O") + "\"}]}" +
+                "]}";
+                var models1127 = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-4-hydrogen-high", RemainingFraction = 0.11, ResetTime = tNow.AddDays(2).ToString("O") },
+                    new() { ModelId = "claude-opus-5-5-high", RemainingFraction = 0.02, ResetTime = tNow.AddHours(4).ToString("O") }
+                };
+                AgQuotaService.ParseQuotaSummary(cand1127, glitchSummary1127, out var g1127Argon, tNow);
+                AgQuotaService.ReconcileQuotaWithModels(cand1127, models1127, quotaGot: true, hasArgonGroupFound: g1127Argon, nowUtcOverride: tNow);
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prev1127, cand1127, models1127, tNow);
+
+                var directCand1127 = new Models.Profile
+                {
+                    Email = "glitch1127@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaWeeklyFraction = 1.0,
+                    QuotaWeeklyResetTime = tNow.AddDays(7).ToString("O"),
+                    Quota5hFraction = null
+                };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(
+                    prev1127,
+                    directCand1127,
+                    new List<Models.AgModelQuotaInfo> { new() { ModelId = "gemini-3.5-flash-lite", RemainingFraction = 0.11 } },
+                    tNow);
+
+                bool glitch1127Ok =
+                    cand1127.QuotaWeeklyFraction.HasValue && Math.Abs(cand1127.QuotaWeeklyFraction.Value - 0.11) < 0.01 &&
+                    cand1127.Quota5hFraction.HasValue && Math.Abs(cand1127.Quota5hFraction.Value - 0.968) < 0.001 &&
+                    cand1127.QuotaWeeklyPercentText != "100%" &&
+                    cand1127.Quota5hPercentText == "97%" &&
+                    directCand1127.QuotaWeeklyFraction.HasValue && Math.Abs(directCand1127.QuotaWeeklyFraction.Value - 0.11) < 0.01 &&
+                    directCand1127.Quota5hFraction.HasValue && Math.Abs(directCand1127.Quota5hFraction.Value - 0.968) < 0.001;
+
+                // Test 3 (14:04 发版滚动回跳复现)：已确认重置 wk=1.0 @ +7d, 5h=1.0 @ +5h (QuotaUpdatedAt = now - 2m)；
+                // 手动刷新命中滞后 Google 副本返回 wk=0.111 @ +2d (resetTime 倒退 5 天！) -> 抑制脏读回跳，保持 1.0 @ +7d
+                var prev1404 = new Models.Profile
+                {
+                    Email = "rollout1404@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-2),
+                    QuotaWeeklyFraction = 1.0,
+                    QuotaWeeklyResetTime = tNow.AddDays(7).ToString("O"),
+                    Quota5hFraction = 1.0,
+                    Quota5hResetTime = tNow.AddHours(5).ToString("O")
+                };
+                var laggingCand1404 = new Models.Profile
+                {
+                    Email = "rollout1404@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaWeeklyFraction = 0.111,
+                    QuotaWeeklyResetTime = tNow.AddDays(2).ToString("O"),
+                    Quota5hFraction = 0.073,
+                    Quota5hResetTime = tNow.AddMinutes(35).ToString("O")
+                };
+                var laggingModels1404 = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-4-hydrogen-high", RemainingFraction = 0.07, ResetTime = tNow.AddMinutes(35).ToString("O") }
+                };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prev1404, laggingCand1404, laggingModels1404, tNow);
+                bool rolloutBounce1404Ok =
+                    laggingCand1404.QuotaWeeklyFraction == 1.0 &&
+                    laggingCand1404.QuotaWeeklyResetTime == prev1404.QuotaWeeklyResetTime &&
+                    laggingCand1404.Quota5hFraction == 1.0 &&
+                    laggingCand1404.Quota5hResetTime == prev1404.Quota5hResetTime;
+
+                // Test 4: 真实提前集体重置（Summary 与 FetchModels 同步返回 1.0 @ +7d/+5h）必须立即生效
+                var prevBeforeReset = new Models.Profile
+                {
+                    Email = "true-reset@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-1),
+                    QuotaWeeklyFraction = 0.112,
+                    QuotaWeeklyResetTime = tNow.AddDays(2).ToString("O"),
+                    Quota5hFraction = 0.073,
+                    Quota5hResetTime = tNow.AddMinutes(35).ToString("O")
+                };
+                var candTrueReset = AgQuotaService.CloneQuotaSnapshot(prevBeforeReset);
+                var trueResetSummary = "{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":[" +
+                    "{\"bucketId\":\"gemini-5h\",\"window\":\"5h\",\"remainingFraction\":1.0,\"resetTime\":\"" + tNow.AddHours(5).ToString("O") + "\"}," +
+                    "{\"bucketId\":\"gemini-weekly\",\"window\":\"weekly\",\"remainingFraction\":1.0,\"resetTime\":\"" + tNow.AddDays(7).ToString("O") + "\"}" +
+                "]}]}";
+                var trueResetModels = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-4-hydrogen-high", RemainingFraction = 1.0, ResetTime = tNow.AddDays(7).ToString("O") }
+                };
+                AgQuotaService.ParseQuotaSummary(candTrueReset, trueResetSummary, out var trArgon, tNow);
+                AgQuotaService.ReconcileQuotaWithModels(candTrueReset, trueResetModels, quotaGot: true, hasArgonGroupFound: trArgon, nowUtcOverride: tNow);
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prevBeforeReset, candTrueReset, trueResetModels, tNow);
+                bool trueResetAcceptedOk =
+                    candTrueReset.QuotaWeeklyFraction == 1.0 &&
+                    candTrueReset.Quota5hFraction == 1.0;
+
+                // Test 5: 重置确认后的同周期正常消耗（resetTime 保持在 ±5m 内不变，配额下降 > 8%）必须完全放行，绝不被防回跳误拦
+                var candNormalBurn = new Models.Profile
+                {
+                    Email = "rollout1404@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaWeeklyFraction = 0.85,
+                    QuotaWeeklyResetTime = tNow.AddDays(7).AddMinutes(1).ToString("O"),
+                    Quota5hFraction = 0.72,
+                    Quota5hResetTime = tNow.AddHours(5).AddMinutes(-2).ToString("O")
+                };
+                var burnModels = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-4-hydrogen-high", RemainingFraction = 0.72, ResetTime = tNow.AddHours(5).AddMinutes(-2).ToString("O") }
+                };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prev1404, candNormalBurn, burnModels, tNow);
+                bool normalPostResetBurnOk =
+                    candNormalBurn.QuotaWeeklyFraction.HasValue && Math.Abs(candNormalBurn.QuotaWeeklyFraction.Value - 0.85) < 1e-6 &&
+                    candNormalBurn.Quota5hFraction.HasValue && Math.Abs(candNormalBurn.Quota5hFraction.Value - 0.72) < 1e-6;
+
+                // Test 6 (Case B 30 分钟硬过期防无限锁死)：若 35 分钟前曾写入 1.0 @ (tNow-35m)+7d，即使轮询每分钟刷新使 QuotaUpdatedAt = tNow - 1m，
+                // 因 (prevRst - 7d) < tNow - 30m，30 分钟保护期已严格届满，必须正常放行真实配额 0.11 @ +2d，绝不无限锁在 100%
+                var prevStale35m = new Models.Profile
+                {
+                    Email = "expiry30m@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-1),
+                    QuotaWeeklyFraction = 1.0,
+                    QuotaWeeklyResetTime = tNow.AddMinutes(-35).AddDays(7).ToString("O"),
+                    Quota5hFraction = 1.0,
+                    Quota5hResetTime = tNow.AddMinutes(-35).AddHours(5).ToString("O")
+                };
+                var candAfter35m = new Models.Profile
+                {
+                    Email = "expiry30m@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaWeeklyFraction = 0.111,
+                    QuotaWeeklyResetTime = tNow.AddDays(2).ToString("O"),
+                    Quota5hFraction = 0.073,
+                    Quota5hResetTime = tNow.AddMinutes(35).ToString("O")
+                };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prevStale35m, candAfter35m, laggingModels1404, tNow);
+                bool caseBExpiry30mOk =
+                    candAfter35m.QuotaWeeklyFraction.HasValue && Math.Abs(candAfter35m.QuotaWeeklyFraction.Value - 0.111) < 1e-6 &&
+                    candAfter35m.Quota5hFraction.HasValue && Math.Abs(candAfter35m.Quota5hFraction.Value - 0.073) < 1e-6;
+
+                // Test 7 (周限 < 90% 时合法的 5h 重置绝不被误杀)：prev 为 wk=0.40 @ +3d, 5h=0.50 @ +2h；
+                // Summary 返回 wk=0.40 @ +3d, 5h=1.0 @ +5h，FetchModels 返回 0.40 @ +3d（跨端点一致）-> 5h=1.0 必须正常生效
+                var prevWkLow5hReset = new Models.Profile
+                {
+                    Email = "wklow-5hreset@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-3),
+                    QuotaWeeklyFraction = 0.40,
+                    QuotaWeeklyResetTime = tNow.AddDays(3).ToString("O"),
+                    Quota5hFraction = 0.50,
+                    Quota5hResetTime = tNow.AddHours(2).ToString("O")
+                };
+                var candWkLow5hReset = AgQuotaService.CloneQuotaSnapshot(prevWkLow5hReset);
+                var wkLow5hResetSummary = "{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":[" +
+                    "{\"bucketId\":\"gemini-5h\",\"window\":\"5h\",\"remainingFraction\":1.0,\"resetTime\":\"" + tNow.AddHours(5).ToString("O") + "\"}," +
+                    "{\"bucketId\":\"gemini-weekly\",\"window\":\"weekly\",\"remainingFraction\":0.40,\"resetTime\":\"" + tNow.AddDays(3).ToString("O") + "\"}" +
+                "]}]}";
+                var wkLowModels = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-4-hydrogen-high", RemainingFraction = 0.40, ResetTime = tNow.AddDays(3).ToString("O") }
+                };
+                AgQuotaService.ParseQuotaSummary(candWkLow5hReset, wkLow5hResetSummary, out var wlArgon, tNow);
+                AgQuotaService.ReconcileQuotaWithModels(candWkLow5hReset, wkLowModels, quotaGot: true, hasArgonGroupFound: wlArgon, nowUtcOverride: tNow);
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prevWkLow5hReset, candWkLow5hReset, wkLowModels, tNow);
+                bool legit5hResetWhileWkLowOk =
+                    candWkLow5hReset.Quota5hFraction.HasValue && Math.Abs(candWkLow5hReset.Quota5hFraction.Value - 1.0) < 1e-6 &&
+                    candWkLow5hReset.QuotaWeeklyFraction.HasValue && Math.Abs(candWkLow5hReset.QuotaWeeklyFraction.Value - 0.40) < 1e-6;
+
+                // Test 8 (nezzy 14:06:59 全链路分裂发版复现)：prev 为 wk=0.112 @ +2d, 5h=0.968 @ +2h；
+                // Summary 同时返回 wk=1.0 @ +7d 与 5h=1.0 @ +5h，而 FetchModels 仍为 0.11 @ +2d ->
+                // 即使 Reconcile 先把 wk 拉低到 0.11，Guard 仍须识破同源分裂 Summary 并将 5h 恢复为 0.968（且标记 LastReconcilePulledStandbyDown）
+                var prev1406 = new Models.Profile
+                {
+                    Email = "split1406@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-1),
+                    QuotaWeeklyFraction = 0.112,
+                    QuotaWeeklyResetTime = tNow.AddDays(2).ToString("O"),
+                    Quota5hFraction = 0.968,
+                    Quota5hResetTime = tNow.AddHours(2).ToString("O")
+                };
+                var cand1406 = AgQuotaService.CloneQuotaSnapshot(prev1406);
+                var splitSummary1406 = "{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":[" +
+                    "{\"bucketId\":\"gemini-5h\",\"window\":\"5h\",\"remainingFraction\":1.0,\"resetTime\":\"" + tNow.AddHours(5).ToString("O") + "\"}," +
+                    "{\"bucketId\":\"gemini-weekly\",\"window\":\"weekly\",\"remainingFraction\":1.0,\"resetTime\":\"" + tNow.AddDays(7).ToString("O") + "\"}" +
+                "]}]}";
+                var splitModels1406 = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-4-hydrogen-high", RemainingFraction = 0.11, ResetTime = tNow.AddDays(2).ToString("O") }
+                };
+                AgQuotaService.ParseQuotaSummary(cand1406, splitSummary1406, out var s1406Argon, tNow);
+                AgQuotaService.ReconcileQuotaWithModels(cand1406, splitModels1406, quotaGot: true, hasArgonGroupFound: s1406Argon, nowUtcOverride: tNow);
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prev1406, cand1406, splitModels1406, tNow);
+                bool splitRollout1406Ok =
+                    cand1406.LastReconcilePulledStandbyDown &&
+                    cand1406.QuotaWeeklyFraction.HasValue && Math.Abs(cand1406.QuotaWeeklyFraction.Value - 0.11) < 0.01 &&
+                    cand1406.Quota5hFraction.HasValue && Math.Abs(cand1406.Quota5hFraction.Value - 0.968) < 0.001;
+
+                sb.AppendLine($"ag_quota_antiglitch_probe=ok;protoZeroOk={protoZeroOk};nullUiNoMasqueradeOk={nullUiNoMasqueradeOk};glitch1127Ok={glitch1127Ok};rolloutBounce1404Ok={rolloutBounce1404Ok};trueResetAcceptedOk={trueResetAcceptedOk};normalPostResetBurnOk={normalPostResetBurnOk};caseBExpiry30mOk={caseBExpiry30mOk};legit5hResetWhileWkLowOk={legit5hResetWhileWkLowOk};splitRollout1406Ok={splitRollout1406Ok}");
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("ag_quota_antiglitch_probe_err=" + ex.Message);
+            }
+
             // Claude 安全关闭与精准进程识别探测
             try
             {
@@ -1555,6 +1854,227 @@ CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT 
                 var insReport = Services.AgQuotaAnalyticsService.AnalyzeAccount(
                     profIns1, new[] { profIns1, profIns2 }, monthOffset: 0, nowLocalOverride: refLocal);
                 var p3Pool = insReport.Pools.FirstOrDefault(x => x.BucketId == Services.AgQuotaAnalyticsService.Bucket3pWeekly);
+
+                // 5.1 纯单号实测反推 + 零虚拟先验 + 异地空跌过滤断言：
+                // ins1 具备真实消耗（$18 / 90% = $20.00）；同为 Pro 的 ins2 虽掉电 45% 但本地 $0 日志（异地空跌），绝不借用 ins1 的 $20 也绝不伪造虚拟值；Starter 免费号同样不显示虚拟猜测值
+                var profStarter = new Models.Profile
+                {
+                    Name = "free1",
+                    Email = "free1@example.com",
+                    SubscriptionTier = "Starter",
+                    Quota3pWeeklyFraction = 1.0,
+                    QuotaUpdatedAt = refLocal.ToUniversalTime()
+                };
+                var insReport2 = Services.AgQuotaAnalyticsService.AnalyzeAccount(
+                    profIns2, new[] { profIns1, profIns2, profStarter }, monthOffset: 0, nowLocalOverride: refLocal);
+                var insReportFree = Services.AgQuotaAnalyticsService.AnalyzeAccount(
+                    profStarter, new[] { profIns1, profIns2, profStarter }, monthOffset: 0, nowLocalOverride: refLocal);
+                var p3Pool2 = insReport2.Pools.FirstOrDefault(x => x.BucketId == Services.AgQuotaAnalyticsService.Bucket3pWeekly);
+                var p3PoolFree = insReportFree.Pools.FirstOrDefault(x => x.BucketId == Services.AgQuotaAnalyticsService.Bucket3pWeekly);
+                bool noCrossAcctCapBleedOk = p3Pool != null && p3Pool2 != null && p3PoolFree != null &&
+                                             p3Pool.IsMeasuredFromHistory && Math.Abs(p3Pool.EstimatedCapUsd - 20.0) < 0.01 &&
+                                             !p3Pool2.IsMeasuredFromHistory && Math.Abs(p3Pool2.EstimatedCapUsd) < 0.001 &&
+                                             !p3PoolFree.IsMeasuredFromHistory && Math.Abs(p3PoolFree.EstimatedCapUsd) < 0.001;
+
+                // 5.1b 周限耗尽硬封顶 5H 断言：账号前期有真实 Gemini 消费（$3.00 掉电 20% -> 实测满额 $15.00），随后周限耗尽为 0% 且到期 5H 被接口返回为 100%，界面与透视引擎均锁定 5H 为 0% / $0.00 / 周限已尽，且不产生假 5H 回满事件
+                var profWkZero = new Models.Profile
+                {
+                    Name = "wkzero",
+                    Email = "wkzero@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    Quota5hFraction = 1.0,
+                    Quota5hResetTime = refLocal.AddHours(5).ToUniversalTime().ToString("O"),
+                    QuotaWeeklyFraction = 0.0,
+                    QuotaWeeklyResetTime = refLocal.AddDays(3).ToUniversalTime().ToString("O"),
+                    QuotaUpdatedAt = refLocal.ToUniversalTime()
+                };
+                UsageStorage.RecordUsage(UsageStorage.AgentAntigravity, "ag:wkzero@example.com", "wkzero@example.com",
+                    "gemini-4-neon", 1_500_000, 0, refLocal.AddHours(-2),
+                    cacheReadTokens: 0, cacheWriteTokens: 0, durationMs: 0, ttftMs: 0, sourceId: "ag:wkzero:g1");
+                using (var wzConn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={UsageStorage.DbPath}"))
+                {
+                    wzConn.Open();
+                    void InsWzSnap(string bkt, DateTime tLoc, double rem, DateTime rstLoc)
+                    {
+                        using var wc = wzConn.CreateCommand();
+                        wc.CommandText = "INSERT INTO quota_snapshots(ts, account_email, bucket, remaining_fraction, reset_time) VALUES ($t, 'wkzero@example.com', $b, $r, $rt);";
+                        wc.Parameters.AddWithValue("$t", ToEpoch(tLoc));
+                        wc.Parameters.AddWithValue("$b", bkt);
+                        wc.Parameters.AddWithValue("$r", rem);
+                        wc.Parameters.AddWithValue("$rt", ToEpoch(rstLoc));
+                        wc.ExecuteNonQuery();
+                    }
+                    InsWzSnap("gemini-weekly", refLocal.AddHours(-3), 0.05, refLocal.AddDays(3));
+                    InsWzSnap("gemini-weekly", refLocal.AddMinutes(-10), 0.0, refLocal.AddDays(3));
+                    InsWzSnap("gemini-weekly", refLocal.AddMinutes(-2), 0.0, refLocal.AddDays(3));
+                    InsWzSnap("gemini-5h", refLocal.AddHours(-3), 0.40, refLocal.AddMinutes(-3));
+                    InsWzSnap("gemini-5h", refLocal.AddMinutes(-10), 0.20, refLocal.AddMinutes(-3));
+                    InsWzSnap("gemini-5h", refLocal.AddMinutes(-2), 1.00, refLocal.AddHours(5));
+                }
+                Services.AgQuotaAnalyticsService.WarmAccountCapCache(new[] { profIns1, profIns2, profStarter, profWkZero });
+                var wkZeroReport = Services.AgQuotaAnalyticsService.AnalyzeAccount(
+                    profWkZero, new[] { profIns1, profIns2, profStarter, profWkZero }, monthOffset: 0, nowLocalOverride: refLocal);
+                var wkZeroGem5h = wkZeroReport.Pools.First(x => x.BucketId == Services.AgQuotaAnalyticsService.BucketGemini5h);
+                bool weeklyBlocks5hOk =
+                    string.IsNullOrEmpty(profIns2.Quota3pWeeklyUsdText) &&
+                    string.IsNullOrEmpty(profStarter.Quota3pWeeklyUsdText) &&
+                    profWkZero.EffectiveQuota5hFraction == 0.0 &&
+                    Math.Abs(profWkZero.Quota5hPercentValue) < 0.001 &&
+                    profWkZero.Quota5hPercentText == "0%" &&
+                    profWkZero.Quota5hCountdown == I18nService.T("Ag.BlockedByWeekly") &&
+                    profWkZero.Quota5hUsdText == "≈ $0.00 / $15.00" &&
+                    !wkZeroGem5h.IsStandby &&
+                    Math.Abs(wkZeroGem5h.RemainingFraction) < 0.001 &&
+                    Math.Abs(wkZeroGem5h.EstimatedRemainingUsd) < 0.001 &&
+                    Math.Abs(wkZeroGem5h.EstimatedCapUsd - 15.0) < 0.05 &&
+                    wkZeroReport.AccountResetHistory.Count(r => r.BucketId == Services.AgQuotaAnalyticsService.BucketGemini5h) == 0;
+
+                // 5.2 快照锚点后未轮询增量扣减断言：在 QuotaUpdatedAt 之后 60s 新增 $2.00 (claude 400k in) 消耗，池上限不虚涨且剩余估值平滑扣减
+                var gemBefore = insReport.Pools.First(x => x.BucketId == Services.AgQuotaAnalyticsService.Bucket3pWeekly);
+                UsageStorage.RecordUsage(UsageStorage.AgentAntigravity, "ag:ins1@example.com", "ins1@example.com",
+                    "claude-opus-5-5", 400_000, 0, refLocal.AddSeconds(60),
+                    cacheReadTokens: 0, cacheWriteTokens: 0, durationMs: 0, ttftMs: 0, sourceId: "ag:ins1:pending-after-snap");
+                var insReportAfterPending = Services.AgQuotaAnalyticsService.AnalyzeAccount(
+                    profIns1, new[] { profIns1, profIns2 }, monthOffset: 0, nowLocalOverride: refLocal.AddMinutes(2));
+                var p3AfterPending = insReportAfterPending.Pools.First(x => x.BucketId == Services.AgQuotaAnalyticsService.Bucket3pWeekly);
+                bool pendingDeductOk = Math.Abs(p3AfterPending.EstimatedCapUsd - gemBefore.EstimatedCapUsd) < 0.05 &&
+                                       Math.Abs((gemBefore.EstimatedRemainingUsd - p3AfterPending.EstimatedRemainingUsd) - 2.0) < 0.05;
+
+                // 5.3 CLI 换绑保护锁 + 桌面悬浮窗按当前账号过滤 + 配额零变/唯一扣减矛盾纠偏断言
+                Services.AgHookService.BeginCliCredentialSwap("real-ide@example.com", "cli-temp@example.com", ttlSeconds: 60);
+                bool cliSwapGuardOk = Services.AgHookService.ReadCurrentAntigravityEmailFast() == "real-ide@example.com";
+                Services.AgHookService.EndCliCredentialSwap();
+                cliSwapGuardOk = cliSwapGuardOk && !Services.AgHookService.TryGetActiveCliSwapGuard(out _, out _);
+
+                var wStatsIns1 = UsageStorage.GetAntigravityWidgetStats("ins1@example.com", new DateTime(2026, 11, 20, 18, 0, 0, DateTimeKind.Local));
+                var wStatsIns2 = UsageStorage.GetAntigravityWidgetStats("ins2@example.com", new DateTime(2026, 11, 20, 18, 0, 0, DateTimeKind.Local));
+                bool widgetPerAcctOk = wStatsIns1.TodayTotalTokens == 1_600_000 && wStatsIns2.TodayTotalTokens == 0;
+
+                var contraTime = new DateTime(2026, 11, 24, 10, 15, 0, DateTimeKind.Local);
+                var contraSched = new DateTime(2026, 11, 24, 15, 0, 0, DateTimeKind.Local);
+                UsageStorage.RecordUsage(UsageStorage.AgentAntigravity, "ag:staleb@example.com", "Antigravity · staleb@example.com",
+                    "gemini-4-carbon", 3500, 500, contraTime, 0, 0, 800, 150, "ag:conv-contradict:1");
+                using (var cConn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={UsageStorage.DbPath}"))
+                {
+                    cConn.Open();
+                    void InsContraSnap(string em, DateTime tLoc, double rem)
+                    {
+                        using var cc = cConn.CreateCommand();
+                        cc.CommandText = "INSERT INTO quota_snapshots(ts, account_email, bucket, remaining_fraction, reset_time) VALUES ($t, $e, 'gemini-5h', $r, $rt);";
+                        cc.Parameters.AddWithValue("$t", ToEpoch(tLoc));
+                        cc.Parameters.AddWithValue("$e", em);
+                        cc.Parameters.AddWithValue("$r", rem);
+                        cc.Parameters.AddWithValue("$rt", ToEpoch(contraSched));
+                        cc.ExecuteNonQuery();
+                    }
+                    InsContraSnap("staleb@example.com", contraTime.AddMinutes(-10), 1.00);
+                    InsContraSnap("staleb@example.com", contraTime.AddMinutes(10), 1.00);
+                    InsContraSnap("reala@example.com", contraTime.AddMinutes(-10), 0.90);
+                    InsContraSnap("reala@example.com", contraTime.AddMinutes(10), 0.80);
+                }
+                int contraHealed = UsageStorage.EnrichAntigravityAccounts(
+                    reconcileFromTs: ToEpoch(contraTime.AddHours(-1)));
+                var agAcctAfterContra = UsageStorage.GetAntigravityAccountModelTotals(qFrom, qTo, 100);
+                long realaTok = agAcctAfterContra.Where(x => x.AccountEmail == "reala@example.com").Sum(x => x.InTokens + x.OutTokens);
+                long stalebTok = agAcctAfterContra.Where(x => x.AccountEmail == "staleb@example.com").Sum(x => x.InTokens + x.OutTokens);
+                bool contradictionHealOk = contraHealed >= 1 && realaTok == 4000 && stalebTok == 0;
+
+                // 5.4 跨设备通用 JSON 账号导出与多格式兼容导入往返断言（兼容 APISwitch 无损还原 + Tools 精简格式导入）
+                var expSrc = new Models.Profile
+                {
+                    Name = "ExportPro",
+                    Email = "export-pro@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    BillingCycleDay = 18,
+                    AccessToken = "ya29.test-at",
+                    RefreshToken = "1//test-rt-export",
+                    IdToken = "eyJ.test",
+                    ExpiryTimestamp = ToEpoch(refLocal.AddHours(1)),
+                    Quota5hFraction = 0.72,
+                    QuotaWeeklyFraction = 0.64,
+                    DeviceProfile = new Models.DeviceProfile { MachineId = "mach-123", DevDeviceId = "dev-456" }
+                };
+                string exportedBundleJson = Services.AgToolsService.ExportAccountsToJsonString(new[] { expSrc });
+                var reimportedA = Services.AgToolsService.ImportAccountsFromJsonText(exportedBundleJson);
+                var reimportedB = Services.AgToolsService.ImportAccountsFromJsonText("[{\"email\":\"tools-min@example.com\",\"refresh_token\":\"1//rt-min-only\"}]");
+                var storedPro = Services.ProfileStore.Load().FirstOrDefault(x => x.Email == "export-pro@example.com");
+                var storedMin = Services.ProfileStore.Load().FirstOrDefault(x => x.Email == "tools-min@example.com");
+                bool agExportImportOk =
+                    exportedBundleJson.Contains("\"refresh_token\": \"1//test-rt-export\"", StringComparison.Ordinal) &&
+                    reimportedA.Count == 1 && reimportedB.Count == 1 &&
+                    storedPro != null &&
+                    storedPro.RefreshToken == "1//test-rt-export" &&
+                    storedPro.IsPaidSubscription == true &&
+                    storedPro.BillingCycleDay == 18 &&
+                    Math.Abs((storedPro.QuotaWeeklyFraction ?? 0) - 0.64) < 0.001 &&
+                    storedPro.DeviceProfile?.MachineId == "mach-123" &&
+                    storedPro.Values.Count > 0 &&
+                    storedMin != null &&
+                    storedMin.RefreshToken == "1//rt-min-only";
+
+                // 5.5 桌面悬浮窗状态记忆持久化断言：确保托盘收起、应用退出与窗口销毁均绝不误覆写上次开启状态，且显式开关精确落盘
+                Services.AppSettingsService.Current.FloatingWidgetEnabled = true;
+                Services.AppSettingsService.Save();
+                Services.AppSettingsService.Reload();
+                bool widgetRememberOn = Services.AppSettingsService.Current.FloatingWidgetEnabled;
+                var testMwForWidget = new MainWindow();
+                var testFw = new Dialogs.FloatingWidgetWindow(testMwForWidget);
+                testFw.UpdateProfiles(new[] { expSrc });
+                testMwForWidget.MarkExitingForTest();
+                testFw.Close();
+                testMwForWidget.Close();
+                Services.AppSettingsService.Reload();
+                bool widgetSurvivesWindowClose = Services.AppSettingsService.Current.FloatingWidgetEnabled;
+                Services.AppSettingsService.Current.FloatingWidgetEnabled = false;
+                Services.AppSettingsService.Save();
+                Services.AppSettingsService.Reload();
+                bool widgetRememberOff = !Services.AppSettingsService.Current.FloatingWidgetEnabled;
+                Services.AppSettingsService.Current.FloatingWidgetEnabled = true;
+                Services.AppSettingsService.Save();
+
+                // 5.6 桌面悬浮窗防消失自愈断言：模拟 Win+D 剥夺 WS_EX_TOPMOST、Win32 强行 SW_HIDE 隐藏及坐标越界 (-50000)，验证 EnsureAliveAndTopmost 无焦点恢复可见、置顶与屏幕内位置，且显式隐藏后绝不误弹回
+                bool widgetSelfHealOk = false;
+                var healMw = new MainWindow();
+                var healFw = new Dialogs.FloatingWidgetWindow(healMw);
+                try
+                {
+                    healFw.UpdateProfiles(new[] { expSrc });
+                    healFw.Show();
+                    healFw.RestoreAfterShow();
+                    var fwHwnd = new System.Windows.Interop.WindowInteropHelper(healFw).Handle;
+                    // 模拟外部剥夺置顶 + 强行隐藏 + 坐标飞出屏幕外
+                    Dialogs.FloatingWidgetWindow.SetWindowPos(
+                        fwHwnd, Dialogs.FloatingWidgetWindow.HWND_NOTOPMOST, 0, 0, 0, 0,
+                        Dialogs.FloatingWidgetWindow.SWP_NOMOVE | Dialogs.FloatingWidgetWindow.SWP_NOSIZE | Dialogs.FloatingWidgetWindow.SWP_NOACTIVATE);
+                    Dialogs.FloatingWidgetWindow.ShowWindow(fwHwnd, Dialogs.FloatingWidgetWindow.SW_HIDE);
+                    healFw.Left = -50000;
+                    healFw.Top = -50000;
+                    bool strippedTopmost = !Dialogs.FloatingWidgetWindow.HasTopmostExStyle(fwHwnd);
+
+                    healFw.EnsureAliveAndTopmost();
+                    bool healedVisible = Dialogs.FloatingWidgetWindow.IsWindowVisible(fwHwnd);
+                    bool healedTopmost = Dialogs.FloatingWidgetWindow.HasTopmostExStyle(fwHwnd);
+                    bool healedBounds = healFw.Left > -10000 && healFw.Top > -10000 && healFw.WindowState == WindowState.Normal;
+
+                    // 显式隐藏后调用 EnsureAliveAndTopmost 绝不能误弹回
+                    healFw.PrepareForHide();
+                    healFw.Hide();
+                    healFw.EnsureAliveAndTopmost();
+                    bool explicitHideRespected = !Dialogs.FloatingWidgetWindow.IsWindowVisible(fwHwnd);
+
+                    widgetSelfHealOk = strippedTopmost && healedVisible && healedTopmost && healedBounds && explicitHideRespected;
+                }
+                finally
+                {
+                    healMw.MarkExitingForTest();
+                    healFw.ForceClose();
+                    healMw.Close();
+                }
+
+                bool widgetPersistOk = widgetRememberOn && widgetSurvivesWindowClose && widgetRememberOff && widgetSelfHealOk;
+
                 bool agQuotaInsightOk =
                     insReport.PeriodStartLocal.Date == new DateTime(2026, 11, 10) &&
                     insReport.PeriodEndLocal.Date == new DateTime(2026, 12, 10) &&
@@ -1564,7 +2084,8 @@ CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT 
                     Math.Abs(insReport.ExpiredUnusedWasteUsd - 10.0) < 0.5 &&
                     insReport.OfficialMassResetCount == 1 &&
                     Math.Abs(insReport.OfficialMassResetBonusUsd - 8.0) < 0.5 &&
-                    insReport.AccountResetHistory.Any(r => r.IsGlobalMassReset && r.MassResetAccountCount == 2);
+                    insReport.AccountResetHistory.Any(r => r.IsGlobalMassReset && r.MassResetAccountCount == 2) &&
+                    noCrossAcctCapBleedOk && weeklyBlocks5hOk && pendingDeductOk && cliSwapGuardOk && widgetPerAcctOk && contradictionHealOk && agExportImportOk && widgetPersistOk;
 
                 bool agAcctUsageOk = hookInstallOk && hookExecOk && hookUninstallOk &&
                                      mergedProviderOk && pricingOk && agQuotaInsightOk &&

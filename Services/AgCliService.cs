@@ -135,9 +135,15 @@ public static class AgCliService
         catch { }
         bool restoreSysCred = !profile.IsCurrent && !AgPaths.IsSandboxed;
         string? credMgrBackup = null;
+        string? realActiveBeforeSwap = null;
         if (restoreSysCred)
         {
-            try { credMgrBackup = CredentialManager.ReadCredential(AgToolsService.CredTargetName); }
+            try
+            {
+                realActiveBeforeSwap = AgHookService.ReadCurrentAntigravityEmailFast(ignoreSwapGuard: true);
+                credMgrBackup = CredentialManager.ReadCredential(AgToolsService.CredTargetName);
+                AgHookService.BeginCliCredentialSwap(realActiveBeforeSwap, profile.Email, ttlSeconds: 180);
+            }
             catch { }
         }
 
@@ -274,6 +280,10 @@ public static class AgCliService
                         CredentialManager.DeleteCredential(AgToolsService.CredTargetName);
                 }
                 catch { }
+                finally
+                {
+                    AgHookService.EndCliCredentialSwap();
+                }
             }
             // 9. 删除本次新增的对话，避免污染用户会话列表
             CleanupConversations(snap);

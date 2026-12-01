@@ -17,6 +17,102 @@ public static class AgHookService
     public static string TurnLogPath =>
         Path.Combine(AgPaths.AppData, "APISwitch", "ag_turn_accounts.jsonl");
 
+    public static string CliSwapGuardPath =>
+        Path.Combine(AgPaths.AppData, "APISwitch", "ag_cli_swap_guard.json");
+
+    private static readonly object SwapGuardLock = new();
+    private static (string RealEmail, string ActivatingEmail, long ExpiresTs)? InProcSwapGuard;
+
+    /// <summary>
+    /// 在 AgCliService 临时将系统凭据换绑为非当前账号前开启保护锁，防止后台快扫、界面刷新或 CLI Stop 钩子把被激活账号误记为当前使用账号。
+    /// </summary>
+    public static void BeginCliCredentialSwap(string? realActiveEmail, string? activatingEmail, int ttlSeconds = 180)
+    {
+        string real = (realActiveEmail ?? "").Trim().ToLowerInvariant();
+        string act = (activatingEmail ?? "").Trim().ToLowerInvariant();
+        long exp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + Math.Max(30, ttlSeconds);
+
+        lock (SwapGuardLock)
+        {
+            InProcSwapGuard = (real, act, exp);
+        }
+
+        try
+        {
+            var path = CliSwapGuardPath;
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var json = JsonSerializer.Serialize(new
+            {
+                realEmail = real,
+                activatingEmail = act,
+                expiresTs = exp
+            });
+            File.WriteAllText(path, json, Utf8NoBom);
+        }
+        catch { }
+    }
+
+    public static void EndCliCredentialSwap()
+    {
+        lock (SwapGuardLock)
+        {
+            InProcSwapGuard = null;
+        }
+
+        try
+        {
+            var path = CliSwapGuardPath;
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { }
+    }
+
+    public static bool TryGetActiveCliSwapGuard(out string realEmail, out string activatingEmail)
+    {
+        realEmail = "";
+        activatingEmail = "";
+        long nowTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        lock (SwapGuardLock)
+        {
+            if (InProcSwapGuard.HasValue)
+            {
+                if (InProcSwapGuard.Value.ExpiresTs > nowTs)
+                {
+                    realEmail = InProcSwapGuard.Value.RealEmail;
+                    activatingEmail = InProcSwapGuard.Value.ActivatingEmail;
+                    return true;
+                }
+                InProcSwapGuard = null;
+            }
+        }
+
+        try
+        {
+            var path = CliSwapGuardPath;
+            if (!File.Exists(path)) return false;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var doc = JsonDocument.Parse(fs);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            long exp = root.TryGetProperty("expiresTs", out var expEl) && expEl.TryGetInt64(out var t) ? t : 0;
+            if (exp <= nowTs) return false;
+
+            realEmail = root.TryGetProperty("realEmail", out var rEl) && rEl.ValueKind == JsonValueKind.String
+                ? (rEl.GetString()?.Trim().ToLowerInvariant() ?? "")
+                : "";
+            activatingEmail = root.TryGetProperty("activatingEmail", out var aEl) && aEl.ValueKind == JsonValueKind.String
+                ? (aEl.GetString()?.Trim().ToLowerInvariant() ?? "")
+                : "";
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static string PluginDir
     {
         get
@@ -44,7 +140,29 @@ public static class AgHookService
         {
             string rawInput = ReadStdinWithTimeout(450);
             string convId = ExtractConversationId(rawInput);
-            string email = ReadCurrentAntigravityEmailFast();
+
+            // 若当前正处于 AgCliService 后台激活非当前账号期间，忽略无 IDE 会话目录的 CLI 合成回合（如“只回复1”），绝不污染归属日志
+            bool swapActive = TryGetActiveCliSwapGuard(out var guardedRealEmail, out _);
+            if (swapActive && string.IsNullOrWhiteSpace(convId))
+            {
+                WriteStopDecisionToStdout();
+                return 0;
+            }
+
+            if (!string.IsNullOrWhiteSpace(convId) && !AgPaths.IsSandboxed)
+            {
+                var brainConvDir = Path.Combine(ClaudeCli.HomeDir, ".gemini", "antigravity", "brain", convId);
+                if (!Directory.Exists(brainConvDir))
+                {
+                    // 非 Antigravity IDE brain 会话（例如独立 CLI 临时会话），不写入 IDE 会话归属表
+                    WriteStopDecisionToStdout();
+                    return 0;
+                }
+            }
+
+            string email = swapActive && !string.IsNullOrWhiteSpace(guardedRealEmail)
+                ? guardedRealEmail
+                : ReadCurrentAntigravityEmailFast();
 
             if (!string.IsNullOrWhiteSpace(email))
             {
@@ -56,6 +174,12 @@ public static class AgHookService
             // 钩子任何异常均静默降级，绝不阻塞 Antigravity 正常对话结束
         }
 
+        WriteStopDecisionToStdout();
+        return 0;
+    }
+
+    private static void WriteStopDecisionToStdout()
+    {
         try
         {
             using var stdout = Console.OpenStandardOutput();
@@ -64,8 +188,6 @@ public static class AgHookService
             stdout.Flush();
         }
         catch { }
-
-        return 0;
     }
 
     /// <summary>按当前应用设置同步安装或卸载全局追踪插件。</summary>
@@ -170,11 +292,33 @@ public static class AgHookService
     }
 
     /// <summary>
-    /// 仅读取本地轻量 JSON 文件获取当前 Antigravity 登录邮箱（不读加密凭据库、不发起任何网络请求）。
+    /// 极速（&lt;0.1ms，零网络请求）读取当前 Antigravity IDE 真实生效登录邮箱：
+    /// 1) 若处于 AgCliService 临时换绑窗口，直接返回换绑前锁定的真实活跃账号；
+    /// 2) 非沙盒环境优先读取 Windows 凭据管理器 gemini:antigravity（用户在 IDE 内手动切号时唯一实时更新的权威源）；
+    /// 3) 兜底读取 %APPDATA%\Antigravity\app_storage.json -&gt; agy.onboarding.lastLoginUsername（严禁回退至 Gemini CLI 的 ~/.gemini/google_accounts.json，避免跨工具串号）。
     /// </summary>
-    public static string ReadCurrentAntigravityEmailFast()
+    public static string ReadCurrentAntigravityEmailFast(bool ignoreSwapGuard = false)
     {
-        // 1. Antigravity 2.x Hub: %APPDATA%\Antigravity\app_storage.json -> agy.onboarding.lastLoginUsername
+        if (!ignoreSwapGuard && TryGetActiveCliSwapGuard(out var guardedRealEmail, out _))
+        {
+            if (!string.IsNullOrWhiteSpace(guardedRealEmail) && guardedRealEmail.Contains('@'))
+                return guardedRealEmail;
+        }
+
+        // 1. 权威实时源（非沙盒环境）：Windows Credential Manager -> gemini:antigravity
+        if (!AgPaths.IsSandboxed)
+        {
+            try
+            {
+                var rawCred = CredentialManager.ReadCredential(AgToolsService.CredTargetName);
+                var snap = AgToolsService.ParseCredentialManagerJson(rawCred);
+                if (snap != null && !string.IsNullOrWhiteSpace(snap.Email) && snap.Email.Contains('@'))
+                    return snap.Email.Trim();
+            }
+            catch { }
+        }
+
+        // 2. Antigravity 2.x Hub: %APPDATA%\Antigravity\app_storage.json -> agy.onboarding.lastLoginUsername
         try
         {
             var hubPath = AgPaths.HubAppStoragePath;
@@ -193,30 +337,6 @@ public static class AgHookService
             }
         }
         catch { }
-
-        // 2. Fallback (非沙盒环境): ~/.gemini/google_accounts.json -> active
-        if (!AgPaths.IsSandboxed)
-        {
-            try
-            {
-                var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                var gaPath = Path.Combine(home, ".gemini", "google_accounts.json");
-                if (File.Exists(gaPath))
-                {
-                    using var fs = new FileStream(gaPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    using var doc = JsonDocument.Parse(fs);
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                        doc.RootElement.TryGetProperty("active", out var actEl) &&
-                        actEl.ValueKind == JsonValueKind.String)
-                    {
-                        var act = actEl.GetString()?.Trim();
-                        if (!string.IsNullOrEmpty(act) && act.Contains('@'))
-                            return act;
-                    }
-                }
-            }
-            catch { }
-        }
 
         return "";
     }

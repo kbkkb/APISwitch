@@ -333,134 +333,143 @@ public static class AgQuotaService
                 if (resp.IsSuccessStatusCode)
                 {
                     var json = await resp.Content.ReadAsStringAsync(cts.Token);
-                    using var doc = JsonDocument.Parse(json);
-                    if (doc.RootElement.TryGetProperty("models", out var modelsElem))
+                    var list = ParseAvailableModelsJson(profile, json, DateTime.UtcNow, out var quotaSummary);
+                    if (list.Count > 0)
                     {
-                        var pickerOrderMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                        if (doc.RootElement.TryGetProperty("agentModelSorts", out var sortsElem) && sortsElem.ValueKind == JsonValueKind.Array)
-                        {
-                            int ordIdx = 0;
-                            foreach (var sortObj in sortsElem.EnumerateArray())
-                            {
-                                if (sortObj.TryGetProperty("groups", out var grps) && grps.ValueKind == JsonValueKind.Array)
-                                {
-                                    foreach (var grp in grps.EnumerateArray())
-                                    {
-                                        if (grp.TryGetProperty("modelIds", out var mIds) && mIds.ValueKind == JsonValueKind.Array)
-                                        {
-                                            foreach (var mid in mIds.EnumerateArray())
-                                            {
-                                                var idStr = mid.GetString();
-                                                if (!string.IsNullOrWhiteSpace(idStr) && !pickerOrderMap.ContainsKey(idStr))
-                                                    pickerOrderMap[idStr] = ordIdx++;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        var groupMetaMap = new Dictionary<string, (string GroupKey, string GroupName, string ThinkingName)>(StringComparer.OrdinalIgnoreCase);
-                        if (doc.RootElement.TryGetProperty("groupedModels", out var gmElem) && gmElem.ValueKind == JsonValueKind.Object)
-                        {
-                            foreach (var gProp in gmElem.EnumerateObject())
-                            {
-                                var gKey = gProp.Name;
-                                var gDisplay = gProp.Value.TryGetProperty("displayName", out var gdn) ? gdn.GetString() ?? gKey : gKey;
-                                if (gProp.Value.TryGetProperty("supportedThinkingLevels", out var lvls) && lvls.ValueKind == JsonValueKind.Array)
-                                {
-                                    foreach (var lvl in lvls.EnumerateArray())
-                                    {
-                                        var sfx = lvl.TryGetProperty("thinkingSuffix", out var tsfx) ? tsfx.GetString() : null;
-                                        var tdn = lvl.TryGetProperty("thinkingDisplayName", out var tdnEl) ? tdnEl.GetString() ?? "" : "";
-                                        if (!string.IsNullOrWhiteSpace(sfx))
-                                        {
-                                            groupMetaMap[$"{gKey}-{sfx}"] = (gKey, gDisplay, tdn);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        var list = new List<AgModelQuotaInfo>();
-                        var quotaSummary = new List<string>();
-                        bool hasActiveArgon = false;
-                        bool hasDisabledArgon = false;
-                        bool hasActiveProExclusive = false;
-                        bool hasDisabledProExclusive = false;
-                        foreach (var prop in modelsElem.EnumerateObject())
-                        {
-                            var val = prop.Value;
-                            bool disabled = val.TryGetProperty("disabled", out var dis) && dis.ValueKind == JsonValueKind.True;
-                            if (prop.Name.Contains("argon", StringComparison.OrdinalIgnoreCase))
-                            {
-                                if (disabled) hasDisabledArgon = true;
-                                else hasActiveArgon = true;
-                            }
-                            if (prop.Name.Contains("argon", StringComparison.OrdinalIgnoreCase) ||
-                                prop.Name.Contains("gemini-4-neon", StringComparison.OrdinalIgnoreCase) ||
-                                prop.Name.Contains("gemini-4-carbon", StringComparison.OrdinalIgnoreCase))
-                            {
-                                if (disabled) hasDisabledProExclusive = true;
-                                else hasActiveProExclusive = true;
-                            }
-
-                            double? remaining = null;
-                            string? resetTime = null;
-                            if (val.TryGetProperty("quotaInfo", out var qi))
-                            {
-                                if (qi.TryGetProperty("remainingFraction", out var rf) && rf.TryGetDouble(out var rfd))
-                                {
-                                    remaining = rfd;
-                                    quotaSummary.Add($"{prop.Name}={rfd:0.##}");
-                                }
-                                if (qi.TryGetProperty("resetTime", out var rt) && rt.ValueKind == JsonValueKind.String)
-                                    resetTime = rt.GetString();
-                            }
-
-                            int pOrder = pickerOrderMap.TryGetValue(prop.Name, out var ord) ? ord : -1;
-                            bool pVisible = pOrder >= 0 && !disabled;
-                            groupMetaMap.TryGetValue(prop.Name, out var gm);
-
-                            list.Add(new AgModelQuotaInfo
-                            {
-                                ModelId = prop.Name,
-                                DisplayName = val.TryGetProperty("displayName", out var dn) && !string.IsNullOrWhiteSpace(dn.GetString())
-                                    ? dn.GetString()! : prop.Name,
-                                RemainingFraction = remaining,
-                                ResetTime = resetTime,
-                                Recommended = val.TryGetProperty("recommended", out var rec) && rec.ValueKind == JsonValueKind.True,
-                                Disabled = disabled,
-                                SupportsThinking = val.TryGetProperty("supportsThinking", out var st) && st.ValueKind == JsonValueKind.True,
-                                SupportsImages = val.TryGetProperty("supportsImages", out var si) && si.ValueKind == JsonValueKind.True,
-                                MaxTokens = val.TryGetProperty("maxTokens", out var mt) && mt.TryGetInt32(out var mti) ? mti : 0,
-                                MaxOutputTokens = val.TryGetProperty("maxOutputTokens", out var mot) && mot.TryGetInt32(out var moti) ? moti : 0,
-                                IsPickerVisible = pVisible,
-                                PickerOrder = pOrder,
-                                GroupKey = gm.GroupKey,
-                                GroupDisplayName = gm.GroupName,
-                                ThinkingDisplayName = gm.ThinkingName,
-                            });
-                        }
-                        if (hasActiveArgon || (profile.IsProTier && hasActiveProExclusive))
-                        {
-                            profile.IsPaidSubscription = true;
-                        }
-                        else if ((hasDisabledArgon || hasDisabledProExclusive) && !hasActiveProExclusive && profile.IsProTier && !profile.IsUltra)
-                        {
-                            profile.IsPaidSubscription = false;
-                        }
-                        if (list.Count > 0)
-                        {
-                            App.LogStartup($"AgFetchModels: {list.Count} models; quota: {string.Join(" ", quotaSummary)}");
-                            return (list, json);
-                        }
+                        App.LogStartup($"AgFetchModels: {list.Count} models; quota: {string.Join(" ", quotaSummary)}");
+                        return (list, json);
                     }
                 }
             }
             catch { }
         }
         return (new List<AgModelQuotaInfo>(), null);
+    }
+
+    internal static List<AgModelQuotaInfo> ParseAvailableModelsJson(
+        Profile profile,
+        string json,
+        DateTime? nowUtcOverride,
+        out List<string> quotaSummary)
+    {
+        quotaSummary = new List<string>();
+        var list = new List<AgModelQuotaInfo>();
+        var nowUtc = nowUtcOverride ?? DateTime.UtcNow;
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("models", out var modelsElem))
+            return list;
+
+        var pickerOrderMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (doc.RootElement.TryGetProperty("agentModelSorts", out var sortsElem) && sortsElem.ValueKind == JsonValueKind.Array)
+        {
+            int ordIdx = 0;
+            foreach (var sortObj in sortsElem.EnumerateArray())
+            {
+                if (sortObj.TryGetProperty("groups", out var grps) && grps.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var grp in grps.EnumerateArray())
+                    {
+                        if (grp.TryGetProperty("modelIds", out var mIds) && mIds.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var mid in mIds.EnumerateArray())
+                            {
+                                var idStr = mid.GetString();
+                                if (!string.IsNullOrWhiteSpace(idStr) && !pickerOrderMap.ContainsKey(idStr))
+                                    pickerOrderMap[idStr] = ordIdx++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var groupMetaMap = new Dictionary<string, (string GroupKey, string GroupName, string ThinkingName)>(StringComparer.OrdinalIgnoreCase);
+        if (doc.RootElement.TryGetProperty("groupedModels", out var gmElem) && gmElem.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var gProp in gmElem.EnumerateObject())
+            {
+                var gKey = gProp.Name;
+                var gDisplay = gProp.Value.TryGetProperty("displayName", out var gdn) ? gdn.GetString() ?? gKey : gKey;
+                if (gProp.Value.TryGetProperty("supportedThinkingLevels", out var lvls) && lvls.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var lvl in lvls.EnumerateArray())
+                    {
+                        var sfx = lvl.TryGetProperty("thinkingSuffix", out var tsfx) ? tsfx.GetString() : null;
+                        var tdn = lvl.TryGetProperty("thinkingDisplayName", out var tdnEl) ? tdnEl.GetString() ?? "" : "";
+                        if (!string.IsNullOrWhiteSpace(sfx))
+                        {
+                            groupMetaMap[$"{gKey}-{sfx}"] = (gKey, gDisplay, tdn);
+                        }
+                    }
+                }
+            }
+        }
+
+        bool hasActiveArgon = false;
+        bool hasDisabledArgon = false;
+        bool hasActiveProExclusive = false;
+        bool hasDisabledProExclusive = false;
+        foreach (var prop in modelsElem.EnumerateObject())
+        {
+            var val = prop.Value;
+            bool disabled = val.TryGetProperty("disabled", out var dis) && dis.ValueKind == JsonValueKind.True;
+            if (prop.Name.Contains("argon", StringComparison.OrdinalIgnoreCase))
+            {
+                if (disabled) hasDisabledArgon = true;
+                else hasActiveArgon = true;
+            }
+            if (prop.Name.Contains("argon", StringComparison.OrdinalIgnoreCase) ||
+                prop.Name.Contains("gemini-4-neon", StringComparison.OrdinalIgnoreCase) ||
+                prop.Name.Contains("gemini-4-carbon", StringComparison.OrdinalIgnoreCase))
+            {
+                if (disabled) hasDisabledProExclusive = true;
+                else hasActiveProExclusive = true;
+            }
+
+            double? remaining = null;
+            string? resetTime = null;
+            if (val.TryGetProperty("quotaInfo", out var qi))
+            {
+                if (qi.TryGetProperty("resetTime", out var rt) && rt.ValueKind == JsonValueKind.String)
+                    resetTime = rt.GetString();
+                remaining = TryResolveBucketFraction(qi, "remainingFraction", resetTime, nowUtc);
+                if (remaining.HasValue)
+                    quotaSummary.Add($"{prop.Name}={remaining.Value:0.##}");
+            }
+
+            int pOrder = pickerOrderMap.TryGetValue(prop.Name, out var ord) ? ord : -1;
+            bool pVisible = pOrder >= 0 && !disabled;
+            groupMetaMap.TryGetValue(prop.Name, out var gm);
+
+            list.Add(new AgModelQuotaInfo
+            {
+                ModelId = prop.Name,
+                DisplayName = val.TryGetProperty("displayName", out var dn) && !string.IsNullOrWhiteSpace(dn.GetString())
+                    ? dn.GetString()! : prop.Name,
+                RemainingFraction = remaining,
+                ResetTime = resetTime,
+                Recommended = val.TryGetProperty("recommended", out var rec) && rec.ValueKind == JsonValueKind.True,
+                Disabled = disabled,
+                SupportsThinking = val.TryGetProperty("supportsThinking", out var st) && st.ValueKind == JsonValueKind.True,
+                SupportsImages = val.TryGetProperty("supportsImages", out var si) && si.ValueKind == JsonValueKind.True,
+                MaxTokens = val.TryGetProperty("maxTokens", out var mt) && mt.TryGetInt32(out var mti) ? mti : 0,
+                MaxOutputTokens = val.TryGetProperty("maxOutputTokens", out var mot) && mot.TryGetInt32(out var moti) ? moti : 0,
+                IsPickerVisible = pVisible,
+                PickerOrder = pOrder,
+                GroupKey = gm.GroupKey,
+                GroupDisplayName = gm.GroupName,
+                ThinkingDisplayName = gm.ThinkingName,
+            });
+        }
+        if (hasActiveArgon || (profile.IsProTier && hasActiveProExclusive))
+        {
+            profile.IsPaidSubscription = true;
+        }
+        else if ((hasDisabledArgon || hasDisabledProExclusive) && !hasActiveProExclusive && profile.IsProTier && !profile.IsUltra)
+        {
+            profile.IsPaidSubscription = false;
+        }
+        return list;
     }
 
     /// <summary>
@@ -1171,6 +1180,7 @@ public static class AgQuotaService
             return false;
 
         var token = profile.AccessToken;
+        var prevSnapshot = CloneQuotaSnapshot(profile);
 
         // 1. 优先调用 loadCodeAssist 确定订阅阶梯 (Starter / Pro / Ultra) 与关联 project
         string? companionProject = null;
@@ -1227,10 +1237,11 @@ public static class AgQuotaService
         var modelsTask = FetchAvailableModelsDetailAsync(profile, token);
         await Task.WhenAll(summaryTask, modelsTask);
 
+        var nowUtc = DateTime.UtcNow;
         summaryJson = summaryTask.Result;
         if (!string.IsNullOrEmpty(summaryJson))
         {
-            ParseQuotaSummary(profile, summaryJson, out hasArgonGroupInSummary);
+            ParseQuotaSummary(profile, summaryJson, out hasArgonGroupInSummary, nowUtc);
             quotaGot = true;
         }
 
@@ -1238,17 +1249,27 @@ public static class AgQuotaService
         if (modelQuotas.Count > 0)
         {
             profile.ModelQuotas = modelQuotas;
-            quotaGot = ReconcileQuotaWithModels(profile, modelQuotas, quotaGot, hasArgonGroupInSummary);
+            quotaGot = ReconcileQuotaWithModels(profile, modelQuotas, quotaGot, hasArgonGroupInSummary, nowUtc);
+        }
+
+        bool guardAdjusted = false;
+        if (quotaGot)
+        {
+            guardAdjusted = ApplyAntiGlitchAndRolloutGuard(prevSnapshot, profile, modelQuotas, nowUtc);
         }
 
         if (quotaGot || modelQuotas.Count > 0)
         {
-            _ = AgToolsService.SyncQuotaToToolsAsync(profile, summaryJson, modelsJson);
+            bool suppressRawSummary = guardAdjusted || profile.LastReconcilePulledStandbyDown;
+            _ = AgToolsService.SyncQuotaToToolsAsync(
+                profile,
+                suppressRawSummary ? null : summaryJson,
+                guardAdjusted ? null : modelsJson);
         }
 
         if (quotaGot)
         {
-            profile.QuotaUpdatedAt = DateTime.UtcNow;
+            profile.QuotaUpdatedAt = nowUtc;
 
             // 配额已恢复：清理 429 遗留的"用尽"标记，避免徽章继续显示过期倒计时。
             // IsActivated=false 只表示"上次激活失败"，配额恢复后失败原因已不存在，回落"待激活"。
@@ -1266,11 +1287,15 @@ public static class AgQuotaService
                     }
                 }
             }
-            // 用量监控：写入配额快照（供趋势差分展示）
-            UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "gemini-5h", profile.Quota5hFraction ?? 0, ParseResetUtc(profile.Quota5hResetTime));
-            UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "gemini-weekly", profile.QuotaWeeklyFraction ?? 0, ParseResetUtc(profile.QuotaWeeklyResetTime));
-            UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "3p-5h", profile.Quota3p5hFraction ?? 0, ParseResetUtc(profile.Quota3p5hResetTime));
-            UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "3p-weekly", profile.Quota3pWeeklyFraction ?? 0, ParseResetUtc(profile.Quota3pWeeklyResetTime));
+            // 用量监控：仅对实际存在分数的配额桶写入快照，禁止将 null 桶伪造为 0.0@0 落库
+            if (profile.Quota5hFraction.HasValue)
+                UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "gemini-5h", profile.Quota5hFraction.Value, ParseResetUtc(profile.Quota5hResetTime));
+            if (profile.QuotaWeeklyFraction.HasValue)
+                UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "gemini-weekly", profile.QuotaWeeklyFraction.Value, ParseResetUtc(profile.QuotaWeeklyResetTime));
+            if (profile.Quota3p5hFraction.HasValue)
+                UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "3p-5h", profile.Quota3p5hFraction.Value, ParseResetUtc(profile.Quota3p5hResetTime));
+            if (profile.Quota3pWeeklyFraction.HasValue)
+                UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "3p-weekly", profile.Quota3pWeeklyFraction.Value, ParseResetUtc(profile.Quota3pWeeklyResetTime));
             if (Profile.ShowArgonQuotaColumn && profile.QuotaArgon5hFraction.HasValue)
                 UsageStorage.RecordQuotaSnapshot(profile.Email ?? "", "gemini-argon-5h", profile.QuotaArgon5hFraction.Value, ParseResetUtc(profile.QuotaArgon5hResetTime));
             if (Profile.ShowArgonQuotaColumn && profile.QuotaArgonWeeklyFraction.HasValue)
@@ -1323,14 +1348,48 @@ public static class AgQuotaService
         return null;
     }
 
-    static DateTime? ParseResetUtc(string? raw)
+    internal static DateTime? ParseResetUtc(string? raw)
     {
-        if (string.IsNullOrEmpty(raw)) return null;
+        if (string.IsNullOrWhiteSpace(raw)) return null;
         if (DateTime.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var dt))
             return dt;
         return null;
     }
+
+    internal static double? TryResolveBucketFraction(JsonElement obj, string fractionPropName, string? resetTimeRaw, DateTime nowUtc)
+    {
+        if (obj.TryGetProperty(fractionPropName, out var frac) && frac.TryGetDouble(out var d))
+            return Math.Clamp(d, 0.0, 1.0);
+        if (!string.IsNullOrWhiteSpace(resetTimeRaw) &&
+            ParseResetUtc(resetTimeRaw) is { } resetUtc &&
+            resetUtc > nowUtc.AddMinutes(-5))
+        {
+            return 0.0;
+        }
+        return null;
+    }
+
+    internal static Profile CloneQuotaSnapshot(Profile src) => new()
+    {
+        Email = src.Email,
+        SubscriptionTier = src.SubscriptionTier,
+        Plan = src.Plan,
+        IsPaidSubscription = src.IsPaidSubscription,
+        QuotaUpdatedAt = src.QuotaUpdatedAt,
+        Quota5hFraction = src.Quota5hFraction,
+        Quota5hResetTime = src.Quota5hResetTime,
+        QuotaWeeklyFraction = src.QuotaWeeklyFraction,
+        QuotaWeeklyResetTime = src.QuotaWeeklyResetTime,
+        Quota3p5hFraction = src.Quota3p5hFraction,
+        Quota3p5hResetTime = src.Quota3p5hResetTime,
+        Quota3pWeeklyFraction = src.Quota3pWeeklyFraction,
+        Quota3pWeeklyResetTime = src.Quota3pWeeklyResetTime,
+        QuotaArgon5hFraction = src.QuotaArgon5hFraction,
+        QuotaArgon5hResetTime = src.QuotaArgon5hResetTime,
+        QuotaArgonWeeklyFraction = src.QuotaArgonWeeklyFraction,
+        QuotaArgonWeeklyResetTime = src.QuotaArgonWeeklyResetTime,
+    };
 
     static double? AlignIfMatchingWindow(double? currentFraction, string? currentResetRaw, DateTime? modelResetUtc, double modelRemaining)
     {
@@ -1342,9 +1401,43 @@ public static class AgQuotaService
         return currentFraction;
     }
 
-    internal static bool ReconcileQuotaWithModels(Profile profile, List<AgModelQuotaInfo> modelQuotas, bool quotaGot, bool hasArgonGroupFound = false)
+    static bool PullStandbyBucketIfDisagreed(
+        ref double? currentFraction,
+        ref string? currentResetRaw,
+        TimeSpan windowDuration,
+        AgModelQuotaInfo? minLockedModel,
+        DateTime nowUtc)
     {
+        if (!currentFraction.HasValue || currentFraction.Value < 0.99 || minLockedModel == null || !minLockedModel.RemainingFraction.HasValue)
+            return false;
+        double mRem = minLockedModel.RemainingFraction.Value;
+        if (mRem >= 0.95)
+            return false;
+        var mResetUtc = ParseResetUtc(minLockedModel.ResetTime);
+        if (!mResetUtc.HasValue || mResetUtc.Value <= nowUtc.AddMinutes(-5) || mResetUtc.Value >= nowUtc + windowDuration - TimeSpan.FromMinutes(10))
+            return false;
+
+        var curResetUtc = ParseResetUtc(currentResetRaw);
+        bool isCurrentStandby = !curResetUtc.HasValue || curResetUtc.Value >= nowUtc + windowDuration - TimeSpan.FromMinutes(15);
+        if (isCurrentStandby)
+        {
+            currentFraction = mRem;
+            currentResetRaw = minLockedModel.ResetTime;
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool ReconcileQuotaWithModels(
+        Profile profile,
+        List<AgModelQuotaInfo> modelQuotas,
+        bool quotaGot,
+        bool hasArgonGroupFound = false,
+        DateTime? nowUtcOverride = null)
+    {
+        profile.LastReconcilePulledStandbyDown = false;
         if (modelQuotas == null || modelQuotas.Count == 0) return quotaGot;
+        var nowUtc = nowUtcOverride ?? DateTime.UtcNow;
 
         bool hasActiveArgon = modelQuotas.Any(m => !m.Disabled && m.ModelId.Contains("argon", StringComparison.OrdinalIgnoreCase));
         if (!hasActiveArgon && !hasArgonGroupFound)
@@ -1359,6 +1452,19 @@ public static class AgQuotaService
         bool gemFallbackIsWeekly = false;
         AgModelQuotaInfo? argonFallback = null;
         AgModelQuotaInfo? p3Fallback = null;
+
+        AgModelQuotaInfo? gemMinLockedWeekly = null;
+        AgModelQuotaInfo? gemMinLocked5h = null;
+        AgModelQuotaInfo? p3MinLockedWeekly = null;
+        AgModelQuotaInfo? p3MinLocked5h = null;
+        AgModelQuotaInfo? argonMinLockedWeekly = null;
+        AgModelQuotaInfo? argonMinLocked5h = null;
+
+        static void TrackMin(ref AgModelQuotaInfo? slot, AgModelQuotaInfo candidate)
+        {
+            if (slot == null || candidate.RemainingFraction!.Value < slot.RemainingFraction!.Value)
+                slot = candidate;
+        }
 
         foreach (var m in modelQuotas)
         {
@@ -1375,7 +1481,13 @@ public static class AgQuotaService
 
             double rem = m.RemainingFraction.Value;
             var mResetUtc = ParseResetUtc(m.ResetTime);
-            bool isWeeklyReset = mResetUtc.HasValue && (mResetUtc.Value - DateTime.UtcNow).TotalHours > 24;
+            bool isWeeklyReset = mResetUtc.HasValue && (mResetUtc.Value - nowUtc).TotalHours > 24;
+            bool isBeyond5hWindow = mResetUtc.HasValue && (mResetUtc.Value - nowUtc) > TimeSpan.FromHours(5.25);
+            bool isLocked5h = mResetUtc.HasValue && mResetUtc.Value > nowUtc.AddMinutes(-5) &&
+                              mResetUtc.Value < nowUtc + TimeSpan.FromHours(5) - TimeSpan.FromMinutes(10);
+            bool isLockedWeekly = mResetUtc.HasValue && mResetUtc.Value > nowUtc.AddMinutes(-5) &&
+                                  mResetUtc.Value < nowUtc + TimeSpan.FromDays(7) - TimeSpan.FromMinutes(10) &&
+                                  (isBeyond5hWindow || !profile.IsProTier);
 
             if (quotaGot)
             {
@@ -1399,10 +1511,14 @@ public static class AgQuotaService
             if (isArgon)
             {
                 if (argonFallback == null || rem < argonFallback.RemainingFraction!.Value) argonFallback = m;
+                if (isLockedWeekly) TrackMin(ref argonMinLockedWeekly, m);
+                if (isLocked5h) TrackMin(ref argonMinLocked5h, m);
             }
             else if (is3p)
             {
                 if (p3Fallback == null || rem < p3Fallback.RemainingFraction!.Value) p3Fallback = m;
+                if (isLockedWeekly) TrackMin(ref p3MinLockedWeekly, m);
+                if (isLocked5h) TrackMin(ref p3MinLocked5h, m);
             }
             else
             {
@@ -1413,7 +1529,41 @@ public static class AgQuotaService
                     gemFallback = m;
                     gemFallbackIsWeekly = isWeeklyReset;
                 }
+                if (isLockedWeekly) TrackMin(ref gemMinLockedWeekly, m);
+                if (isLocked5h) TrackMin(ref gemMinLocked5h, m);
             }
+        }
+
+        if (quotaGot)
+        {
+            double? g5 = profile.Quota5hFraction; string? g5R = profile.Quota5hResetTime;
+            bool g5Pulled = PullStandbyBucketIfDisagreed(ref g5, ref g5R, TimeSpan.FromHours(5), gemMinLocked5h, nowUtc);
+            profile.Quota5hFraction = g5; profile.Quota5hResetTime = g5R;
+
+            double? gw = profile.QuotaWeeklyFraction; string? gwR = profile.QuotaWeeklyResetTime;
+            bool gwPulled = PullStandbyBucketIfDisagreed(ref gw, ref gwR, TimeSpan.FromDays(7), gemMinLockedWeekly, nowUtc);
+            profile.QuotaWeeklyFraction = gw; profile.QuotaWeeklyResetTime = gwR;
+            profile.LastSummaryGemWeeklyStandbyPulledDown = gwPulled;
+
+            double? p5 = profile.Quota3p5hFraction; string? p5R = profile.Quota3p5hResetTime;
+            bool p5Pulled = PullStandbyBucketIfDisagreed(ref p5, ref p5R, TimeSpan.FromHours(5), p3MinLocked5h, nowUtc);
+            profile.Quota3p5hFraction = p5; profile.Quota3p5hResetTime = p5R;
+
+            double? pw = profile.Quota3pWeeklyFraction; string? pwR = profile.Quota3pWeeklyResetTime;
+            bool pwPulled = PullStandbyBucketIfDisagreed(ref pw, ref pwR, TimeSpan.FromDays(7), p3MinLockedWeekly, nowUtc);
+            profile.Quota3pWeeklyFraction = pw; profile.Quota3pWeeklyResetTime = pwR;
+            profile.LastSummary3pWeeklyStandbyPulledDown = pwPulled;
+
+            double? a5 = profile.QuotaArgon5hFraction; string? a5R = profile.QuotaArgon5hResetTime;
+            bool a5Pulled = PullStandbyBucketIfDisagreed(ref a5, ref a5R, TimeSpan.FromHours(5), argonMinLocked5h, nowUtc);
+            profile.QuotaArgon5hFraction = a5; profile.QuotaArgon5hResetTime = a5R;
+
+            double? aw = profile.QuotaArgonWeeklyFraction; string? awR = profile.QuotaArgonWeeklyResetTime;
+            bool awPulled = PullStandbyBucketIfDisagreed(ref aw, ref awR, TimeSpan.FromDays(7), argonMinLockedWeekly, nowUtc);
+            profile.QuotaArgonWeeklyFraction = aw; profile.QuotaArgonWeeklyResetTime = awR;
+            profile.LastSummaryArgonWeeklyStandbyPulledDown = awPulled;
+
+            profile.LastReconcilePulledStandbyDown = g5Pulled || gwPulled || p5Pulled || pwPulled || a5Pulled || awPulled;
         }
 
         if (!quotaGot)
@@ -1446,23 +1596,282 @@ public static class AgQuotaService
         return quotaGot;
     }
 
-    internal static void ParseQuotaSummary(Profile profile, string json)
-        => ParseQuotaSummary(profile, json, out _);
+    /// <summary>
+    /// 跨端点一致性与重置滚动发布防抖滞回保护：
+    /// 1) Case A：当前周期尚未到期（prevFrac &lt; 0.92 且 prevResetUtc &gt; now + 10m），Summary 突跳至 &gt;= 0.98，
+    ///    而同轮 fetchAvailableModels 显示对应窗口最低剩余 &lt; 0.90（跨端点不一致）→ 拒绝虚假/半发版 100%，恢复先前有效周期；
+    /// 2) Case B：账号刚完成重置确认（prevFrac &gt;= 0.95、prevUpdatedAt 在近 30m 内且重置纪元起点 prevRst - window 在近 30m 内），
+    ///    下一轮命中滞后副本导致配额骤降 &gt; 8% 且 resetTime 向过去倒退 &gt; 30m → 抑制脏读回跳，保持已确认的新周期（同周期正常消耗与单 5h 重置完全放行）。
+    /// </summary>
+    public static bool ApplyAntiGlitchAndRolloutGuard(
+        Profile prevSnapshot,
+        Profile candidate,
+        IReadOnlyList<AgModelQuotaInfo>? fetchedModels,
+        DateTime nowUtc)
+    {
+        if (prevSnapshot == null || candidate == null)
+            return false;
 
-    internal static void ParseQuotaSummary(Profile profile, string json, out bool hasArgonGroupFound)
+        bool changed = false;
+
+        double? minGemFrac = null, minGemWeeklyFrac = null, minGem5hFrac = null, minGemNonWeeklyFrac = null;
+        double? min3pFrac = null, min3pWeeklyFrac = null, min3p5hFrac = null, min3pNonWeeklyFrac = null;
+        double? minArgonFrac = null, minArgonWeeklyFrac = null, minArgon5hFrac = null, minArgonNonWeeklyFrac = null;
+
+        static void MinVal(ref double? cur, double v)
+        {
+            if (!cur.HasValue || v < cur.Value) cur = v;
+        }
+
+        if (fetchedModels != null)
+        {
+            foreach (var m in fetchedModels)
+            {
+                if (m == null || m.Disabled || !m.RemainingFraction.HasValue) continue;
+                if (m.ModelId.StartsWith("tab_", StringComparison.OrdinalIgnoreCase) ||
+                    m.ModelId.StartsWith("chat_", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool isArgon = m.ModelId.Contains("argon", StringComparison.OrdinalIgnoreCase);
+                bool is3p = !isArgon && (m.ModelId.Contains("claude", StringComparison.OrdinalIgnoreCase) ||
+                                         m.ModelId.Contains("gpt", StringComparison.OrdinalIgnoreCase));
+                bool isGemini = !isArgon && !is3p && m.ModelId.Contains("gemini", StringComparison.OrdinalIgnoreCase);
+                if (!isArgon && !is3p && !isGemini) continue;
+
+                double rem = m.RemainingFraction.Value;
+                var mRst = ParseResetUtc(m.ResetTime);
+                bool isBeyond5h = mRst.HasValue && (mRst.Value - nowUtc) > TimeSpan.FromHours(5.25);
+                bool isWithin5h = mRst.HasValue && mRst.Value > nowUtc.AddMinutes(-5) && (mRst.Value - nowUtc) <= TimeSpan.FromHours(5.25);
+
+                if (isArgon)
+                {
+                    MinVal(ref minArgonFrac, rem);
+                    if (isBeyond5h) MinVal(ref minArgonWeeklyFrac, rem);
+                    else MinVal(ref minArgonNonWeeklyFrac, rem);
+                    if (isWithin5h) MinVal(ref minArgon5hFrac, rem);
+                }
+                else if (is3p)
+                {
+                    MinVal(ref min3pFrac, rem);
+                    if (isBeyond5h) MinVal(ref min3pWeeklyFrac, rem);
+                    else MinVal(ref min3pNonWeeklyFrac, rem);
+                    if (isWithin5h) MinVal(ref min3p5hFrac, rem);
+                }
+                else
+                {
+                    MinVal(ref minGemFrac, rem);
+                    if (isBeyond5h) MinVal(ref minGemWeeklyFrac, rem);
+                    else MinVal(ref minGemNonWeeklyFrac, rem);
+                    if (isWithin5h) MinVal(ref minGem5hFrac, rem);
+                }
+            }
+        }
+
+        // Pro 账号若 Summary 瞬时漏掉 5h 桶（candidate.Quota*5hFraction == null）且上一快照仍有未到期的 5h 周期，予以保留
+        bool isPro = candidate.IsProTier || prevSnapshot.IsProTier;
+        if (isPro && !candidate.Quota5hFraction.HasValue &&
+            prevSnapshot.Quota5hFraction.HasValue &&
+            ParseResetUtc(prevSnapshot.Quota5hResetTime) is { } prevG5Rst && prevG5Rst > nowUtc)
+        {
+            candidate.Quota5hFraction = prevSnapshot.Quota5hFraction;
+            candidate.Quota5hResetTime = prevSnapshot.Quota5hResetTime;
+            changed = true;
+        }
+        if (isPro && !candidate.Quota3p5hFraction.HasValue &&
+            prevSnapshot.Quota3p5hFraction.HasValue &&
+            ParseResetUtc(prevSnapshot.Quota3p5hResetTime) is { } prevP5Rst && prevP5Rst > nowUtc)
+        {
+            candidate.Quota3p5hFraction = prevSnapshot.Quota3p5hFraction;
+            candidate.Quota3p5hResetTime = prevSnapshot.Quota3p5hResetTime;
+            changed = true;
+        }
+
+        bool RejectPrematureJump(
+            double? prevFrac,
+            string? prevResetRaw,
+            ref double? candFrac,
+            ref string? candResetRaw,
+            double? poolMinFrac,
+            double? preferredAlignFrac)
+        {
+            if (prevFrac.HasValue && prevFrac.Value < 0.92 &&
+                ParseResetUtc(prevResetRaw) is { } prevRst && prevRst > nowUtc.AddMinutes(10) &&
+                candFrac.HasValue && candFrac.Value >= 0.98 &&
+                poolMinFrac.HasValue && poolMinFrac.Value < 0.90)
+            {
+                candFrac = preferredAlignFrac.HasValue ? Math.Min(prevFrac.Value, preferredAlignFrac.Value) : prevFrac.Value;
+                candResetRaw = prevResetRaw;
+                changed = true;
+                return true;
+            }
+            return false;
+        }
+
+        // Case A: Gemini / 3P / Argon
+        // 注意：5h 桶仅以非周限模型（!isBeyond5h）做直接跨端点否决，避免周限 < 90% 时误杀合法的 5h 单桶重置；
+        //       当周限本身在本轮 Summary 中虚假跳至待机 1.0 且被 FetchModels 否决（含已被 Reconcile 拉低）时，同步拦截同源分裂 Summary 的 5h 假 100%。
+        double? gemWkAlign = minGemWeeklyFrac ?? (!(prevSnapshot.Quota5hFraction.HasValue && prevSnapshot.Quota5hFraction.Value < 0.90) ? minGemFrac : null);
+        double? gWkF = candidate.QuotaWeeklyFraction; string? gWkR = candidate.QuotaWeeklyResetTime;
+        bool gemWkPrematureRejected = RejectPrematureJump(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime, ref gWkF, ref gWkR, minGemFrac, gemWkAlign);
+        candidate.QuotaWeeklyFraction = gWkF; candidate.QuotaWeeklyResetTime = gWkR;
+
+        bool gemWkSplitSummaryDisagreed = gemWkPrematureRejected ||
+            (candidate.LastSummaryGemWeeklyStandbyPulledDown &&
+             prevSnapshot.QuotaWeeklyFraction is < 0.92 &&
+             ParseResetUtc(prevSnapshot.QuotaWeeklyResetTime) is { } pGemWk && pGemWk > nowUtc.AddMinutes(10) &&
+             minGemFrac is < 0.90);
+
+        double? g5F = candidate.Quota5hFraction; string? g5R = candidate.Quota5hResetTime;
+        RejectPrematureJump(prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime, ref g5F, ref g5R, minGemNonWeeklyFrac, minGem5hFrac ?? minGemNonWeeklyFrac);
+        if (gemWkSplitSummaryDisagreed &&
+            prevSnapshot.Quota5hFraction.HasValue && prevSnapshot.Quota5hFraction.Value < 0.995 &&
+            ParseResetUtc(prevSnapshot.Quota5hResetTime) is { } pg5 && pg5 > nowUtc.AddMinutes(10) &&
+            g5F.HasValue && g5F.Value >= 0.995 &&
+            ParseResetUtc(g5R) is { } cg5 && cg5 > pg5.AddMinutes(20))
+        {
+            g5F = prevSnapshot.Quota5hFraction;
+            g5R = prevSnapshot.Quota5hResetTime;
+            changed = true;
+        }
+        candidate.Quota5hFraction = g5F; candidate.Quota5hResetTime = g5R;
+
+        double? p3WkAlign = min3pWeeklyFrac ?? (!(prevSnapshot.Quota3p5hFraction.HasValue && prevSnapshot.Quota3p5hFraction.Value < 0.90) ? min3pFrac : null);
+        double? pWkF = candidate.Quota3pWeeklyFraction; string? pWkR = candidate.Quota3pWeeklyResetTime;
+        bool p3WkPrematureRejected = RejectPrematureJump(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime, ref pWkF, ref pWkR, min3pFrac, p3WkAlign);
+        candidate.Quota3pWeeklyFraction = pWkF; candidate.Quota3pWeeklyResetTime = pWkR;
+
+        bool p3WkSplitSummaryDisagreed = p3WkPrematureRejected ||
+            (candidate.LastSummary3pWeeklyStandbyPulledDown &&
+             prevSnapshot.Quota3pWeeklyFraction is < 0.92 &&
+             ParseResetUtc(prevSnapshot.Quota3pWeeklyResetTime) is { } p3pWk && p3pWk > nowUtc.AddMinutes(10) &&
+             min3pFrac is < 0.90);
+
+        double? p5F = candidate.Quota3p5hFraction; string? p5R = candidate.Quota3p5hResetTime;
+        RejectPrematureJump(prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime, ref p5F, ref p5R, min3pNonWeeklyFrac, min3p5hFrac ?? min3pNonWeeklyFrac);
+        if (p3WkSplitSummaryDisagreed &&
+            prevSnapshot.Quota3p5hFraction.HasValue && prevSnapshot.Quota3p5hFraction.Value < 0.995 &&
+            ParseResetUtc(prevSnapshot.Quota3p5hResetTime) is { } pp5 && pp5 > nowUtc.AddMinutes(10) &&
+            p5F.HasValue && p5F.Value >= 0.995 &&
+            ParseResetUtc(p5R) is { } cp5 && cp5 > pp5.AddMinutes(20))
+        {
+            p5F = prevSnapshot.Quota3p5hFraction;
+            p5R = prevSnapshot.Quota3p5hResetTime;
+            changed = true;
+        }
+        candidate.Quota3p5hFraction = p5F; candidate.Quota3p5hResetTime = p5R;
+
+        double? argWkAlign = minArgonWeeklyFrac ?? (!(prevSnapshot.QuotaArgon5hFraction.HasValue && prevSnapshot.QuotaArgon5hFraction.Value < 0.90) ? minArgonFrac : null);
+        double? aWkF = candidate.QuotaArgonWeeklyFraction; string? aWkR = candidate.QuotaArgonWeeklyResetTime;
+        bool argWkPrematureRejected = RejectPrematureJump(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime, ref aWkF, ref aWkR, minArgonFrac, argWkAlign);
+        candidate.QuotaArgonWeeklyFraction = aWkF; candidate.QuotaArgonWeeklyResetTime = aWkR;
+
+        bool argWkSplitSummaryDisagreed = argWkPrematureRejected ||
+            (candidate.LastSummaryArgonWeeklyStandbyPulledDown &&
+             prevSnapshot.QuotaArgonWeeklyFraction is < 0.92 &&
+             ParseResetUtc(prevSnapshot.QuotaArgonWeeklyResetTime) is { } pArgWk && pArgWk > nowUtc.AddMinutes(10) &&
+             minArgonFrac is < 0.90);
+
+        double? a5F = candidate.QuotaArgon5hFraction; string? a5R = candidate.QuotaArgon5hResetTime;
+        RejectPrematureJump(prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime, ref a5F, ref a5R, minArgonNonWeeklyFrac, minArgon5hFrac ?? minArgonNonWeeklyFrac);
+        if (argWkSplitSummaryDisagreed &&
+            prevSnapshot.QuotaArgon5hFraction.HasValue && prevSnapshot.QuotaArgon5hFraction.Value < 0.995 &&
+            ParseResetUtc(prevSnapshot.QuotaArgon5hResetTime) is { } pa5 && pa5 > nowUtc.AddMinutes(10) &&
+            a5F.HasValue && a5F.Value >= 0.995 &&
+            ParseResetUtc(a5R) is { } ca5 && ca5 > pa5.AddMinutes(20))
+        {
+            a5F = prevSnapshot.QuotaArgon5hFraction;
+            a5R = prevSnapshot.QuotaArgon5hResetTime;
+            changed = true;
+        }
+        candidate.QuotaArgon5hFraction = a5F; candidate.QuotaArgon5hResetTime = a5R;
+
+        // Case B: 重置确认后 30 分钟内抑制滞后副本（resetTime 向过去倒退 > 30m）的脏读回跳；
+        // 同时以 (prevRst - windowDuration) >= nowUtc - 30m 锚定不可变重置纪元起点，防止轮询刷新 QuotaUpdatedAt 造成窗口无限顺延锁死。
+        bool prevRecentlyConfirmed = prevSnapshot.QuotaUpdatedAt.HasValue &&
+                                     prevSnapshot.QuotaUpdatedAt.Value.ToUniversalTime() >= nowUtc.AddMinutes(-30);
+        if (prevRecentlyConfirmed)
+        {
+            bool SuppressStaleRollback(
+                double? prevFrac,
+                string? prevResetRaw,
+                TimeSpan windowDuration,
+                ref double? candFrac,
+                ref string? candResetRaw,
+                bool siblingWeeklyRolledBack = false)
+            {
+                if (!prevFrac.HasValue || prevFrac.Value < 0.95)
+                    return false;
+                if (ParseResetUtc(prevResetRaw) is not { } prevRst)
+                    return false;
+                if ((prevRst - windowDuration) < nowUtc.AddMinutes(-30))
+                    return false;
+                if (!candFrac.HasValue || ParseResetUtc(candResetRaw) is not { } candRst)
+                    return false;
+
+                double minDrop = siblingWeeklyRolledBack ? 0.005 : 0.08;
+                if (candFrac.Value < prevFrac.Value - minDrop &&
+                    candRst < prevRst.AddMinutes(-30))
+                {
+                    candFrac = prevFrac;
+                    candResetRaw = prevResetRaw;
+                    changed = true;
+                    return true;
+                }
+                return false;
+            }
+
+            gWkF = candidate.QuotaWeeklyFraction; gWkR = candidate.QuotaWeeklyResetTime;
+            bool gemWkRolledBack = SuppressStaleRollback(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime, TimeSpan.FromDays(7), ref gWkF, ref gWkR);
+            candidate.QuotaWeeklyFraction = gWkF; candidate.QuotaWeeklyResetTime = gWkR;
+
+            g5F = candidate.Quota5hFraction; g5R = candidate.Quota5hResetTime;
+            SuppressStaleRollback(prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime, TimeSpan.FromHours(5), ref g5F, ref g5R, gemWkRolledBack);
+            candidate.Quota5hFraction = g5F; candidate.Quota5hResetTime = g5R;
+
+            pWkF = candidate.Quota3pWeeklyFraction; pWkR = candidate.Quota3pWeeklyResetTime;
+            bool p3WkRolledBack = SuppressStaleRollback(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime, TimeSpan.FromDays(7), ref pWkF, ref pWkR);
+            candidate.Quota3pWeeklyFraction = pWkF; candidate.Quota3pWeeklyResetTime = pWkR;
+
+            p5F = candidate.Quota3p5hFraction; p5R = candidate.Quota3p5hResetTime;
+            SuppressStaleRollback(prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime, TimeSpan.FromHours(5), ref p5F, ref p5R, p3WkRolledBack);
+            candidate.Quota3p5hFraction = p5F; candidate.Quota3p5hResetTime = p5R;
+
+            aWkF = candidate.QuotaArgonWeeklyFraction; aWkR = candidate.QuotaArgonWeeklyResetTime;
+            bool argWkRolledBack = SuppressStaleRollback(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime, TimeSpan.FromDays(7), ref aWkF, ref aWkR);
+            candidate.QuotaArgonWeeklyFraction = aWkF; candidate.QuotaArgonWeeklyResetTime = aWkR;
+
+            a5F = candidate.QuotaArgon5hFraction; a5R = candidate.QuotaArgon5hResetTime;
+            SuppressStaleRollback(prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime, TimeSpan.FromHours(5), ref a5F, ref a5R, argWkRolledBack);
+            candidate.QuotaArgon5hFraction = a5F; candidate.QuotaArgon5hResetTime = a5R;
+        }
+
+        return changed;
+    }
+
+    internal static void ParseQuotaSummary(Profile profile, string json, DateTime? nowUtcOverride = null)
+        => ParseQuotaSummary(profile, json, out _, nowUtcOverride);
+
+    internal static void ParseQuotaSummary(Profile profile, string json, out bool hasArgonGroupFound, DateTime? nowUtcOverride = null)
     {
         hasArgonGroupFound = false;
+        profile.LastSummaryGemWeeklyStandbyPulledDown = false;
+        profile.LastSummary3pWeeklyStandbyPulledDown = false;
+        profile.LastSummaryArgonWeeklyStandbyPulledDown = false;
+        profile.LastReconcilePulledStandbyDown = false;
         try
         {
+            var nowUtc = nowUtcOverride ?? DateTime.UtcNow;
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("groups", out var groups)) return;
 
             bool isFree = !profile.IsProTier;
 
-            // 标记本批响应中实际包含了哪些配额组，只对返回的组做增量/覆盖更新，
-            // 绝不因为某些端点（如未全量上线的端点）暂缺某个组而盲目将已知数据抹空成 null。
+            // 按具体配额桶粒度跟踪本批响应实际返回的桶，避免组内仅返回 weekly 时将仍处于有效期内的 5h 桶误清为 null
             bool hasGeminiGroup = false;
             bool has3pGroupFound = false;
+            bool hasGem5h = false, hasGemWeekly = false;
+            bool has3p5h = false, has3pWeekly = false;
+            bool hasArgon5h = false, hasArgonWeekly = false;
 
             double? newQuota5hFraction = null;
             string? newQuota5hResetTime = null;
@@ -1491,8 +1900,13 @@ public static class AgQuotaService
                 {
                     var bucketId = bucket.TryGetProperty("bucketId", out var bId) ? bId.GetString() ?? "" : "";
                     var window = bucket.TryGetProperty("window", out var w) ? w.GetString() ?? "" : "";
-                    double fraction = bucket.TryGetProperty("remainingFraction", out var frac) && frac.TryGetDouble(out var d) ? d : 1.0;
-                    string? resetTime = bucket.TryGetProperty("resetTime", out var rt) ? rt.GetString() : null;
+                    string? resetTime = bucket.TryGetProperty("resetTime", out var rt) && rt.ValueKind == JsonValueKind.String
+                        ? rt.GetString()
+                        : null;
+                    double? resolvedFraction = TryResolveBucketFraction(bucket, "remainingFraction", resetTime, nowUtc);
+                    if (!resolvedFraction.HasValue)
+                        continue;
+                    double fraction = resolvedFraction.Value;
 
                     bool is5h = bucketId.Contains("5h", StringComparison.OrdinalIgnoreCase) || window.Equals("5h", StringComparison.OrdinalIgnoreCase);
                     bool isWeekly = bucketId.Contains("weekly", StringComparison.OrdinalIgnoreCase) || window.Equals("weekly", StringComparison.OrdinalIgnoreCase);
@@ -1505,11 +1919,13 @@ public static class AgQuotaService
                         hasArgonGroupFound = true;
                         if (is5h)
                         {
+                            hasArgon5h = true;
                             newQuotaArgon5hFraction = fraction;
                             newQuotaArgon5hResetTime = resetTime;
                         }
                         else if (isWeekly)
                         {
+                            hasArgonWeekly = true;
                             newQuotaArgonWeeklyFraction = fraction;
                             newQuotaArgonWeeklyResetTime = resetTime;
                         }
@@ -1519,11 +1935,13 @@ public static class AgQuotaService
                         has3pGroupFound = true;
                         if (is5h)
                         {
+                            has3p5h = true;
                             newQuota3p5hFraction = fraction;
                             newQuota3p5hResetTime = resetTime;
                         }
                         else if (isWeekly)
                         {
+                            has3pWeekly = true;
                             newQuota3pWeeklyFraction = fraction;
                             newQuota3pWeeklyResetTime = resetTime;
                         }
@@ -1533,11 +1951,13 @@ public static class AgQuotaService
                         hasGeminiGroup = true;
                         if (is5h)
                         {
+                            hasGem5h = true;
                             newQuota5hFraction = fraction;
                             newQuota5hResetTime = resetTime;
                         }
                         else if (isWeekly)
                         {
+                            hasGemWeekly = true;
                             newQuotaWeeklyFraction = fraction;
                             newQuotaWeeklyResetTime = resetTime;
                         }
@@ -1547,26 +1967,58 @@ public static class AgQuotaService
 
             if (hasGeminiGroup)
             {
-                profile.Quota5hFraction = newQuota5hFraction;
-                profile.Quota5hResetTime = newQuota5hResetTime;
-                profile.QuotaWeeklyFraction = newQuotaWeeklyFraction;
-                profile.QuotaWeeklyResetTime = newQuotaWeeklyResetTime;
+                if (hasGem5h)
+                {
+                    profile.Quota5hFraction = newQuota5hFraction;
+                    profile.Quota5hResetTime = newQuota5hResetTime;
+                }
+                else if (profile.Quota5hFraction.HasValue &&
+                         !(profile.IsProTier && ParseResetUtc(profile.Quota5hResetTime) is { } prevG5Utc && prevG5Utc > nowUtc))
+                {
+                    profile.Quota5hFraction = null;
+                    profile.Quota5hResetTime = null;
+                }
+
+                if (hasGemWeekly)
+                {
+                    profile.QuotaWeeklyFraction = newQuotaWeeklyFraction;
+                    profile.QuotaWeeklyResetTime = newQuotaWeeklyResetTime;
+                }
             }
 
             if (has3pGroupFound)
             {
-                profile.Quota3p5hFraction = newQuota3p5hFraction;
-                profile.Quota3p5hResetTime = newQuota3p5hResetTime;
-                profile.Quota3pWeeklyFraction = newQuota3pWeeklyFraction;
-                profile.Quota3pWeeklyResetTime = newQuota3pWeeklyResetTime;
+                if (has3p5h)
+                {
+                    profile.Quota3p5hFraction = newQuota3p5hFraction;
+                    profile.Quota3p5hResetTime = newQuota3p5hResetTime;
+                }
+                else if (profile.Quota3p5hFraction.HasValue &&
+                         !(profile.IsProTier && ParseResetUtc(profile.Quota3p5hResetTime) is { } prevP5Utc && prevP5Utc > nowUtc))
+                {
+                    profile.Quota3p5hFraction = null;
+                    profile.Quota3p5hResetTime = null;
+                }
+
+                if (has3pWeekly)
+                {
+                    profile.Quota3pWeeklyFraction = newQuota3pWeeklyFraction;
+                    profile.Quota3pWeeklyResetTime = newQuota3pWeeklyResetTime;
+                }
             }
 
             if (hasArgonGroupFound)
             {
-                profile.QuotaArgon5hFraction = newQuotaArgon5hFraction;
-                profile.QuotaArgon5hResetTime = newQuotaArgon5hResetTime;
-                profile.QuotaArgonWeeklyFraction = newQuotaArgonWeeklyFraction;
-                profile.QuotaArgonWeeklyResetTime = newQuotaArgonWeeklyResetTime;
+                if (hasArgon5h)
+                {
+                    profile.QuotaArgon5hFraction = newQuotaArgon5hFraction;
+                    profile.QuotaArgon5hResetTime = newQuotaArgon5hResetTime;
+                }
+                if (hasArgonWeekly)
+                {
+                    profile.QuotaArgonWeeklyFraction = newQuotaArgonWeeklyFraction;
+                    profile.QuotaArgonWeeklyResetTime = newQuotaArgonWeeklyResetTime;
+                }
                 profile.IsPaidSubscription = true;
             }
             else if (isFree)
@@ -1581,11 +2033,14 @@ public static class AgQuotaService
             // 防止因端点差异或滚动发布导致付费订阅版与体验版在后台轮询中反复横跳跳变。
 
             // 订阅阶梯双向精准校准：
-            // 1) 无 3P、无 5H、无 Argon：保持 Plus（若 ParseTier 已定为 Plus）或校准为 Starter 免费号；
+            // 1) 无 3P、无 5H、无 Argon 且先前无活跃付费/Pro 证据：保持 Plus（若 ParseTier 已定为 Plus）或校准为 Starter 免费号；
             // 2) 若 ParseTier 已确认为 Plus (g1-plus-tier) 或 Starter，且仅有 weekly 桶（无任何 5H/Argon），
             //    同样保持对应档位并清理 5H/Argon 残留，保留 weekly 配额（Gemini + 3P weekly）；
             // 3) 只有实际返回了 5H 或 Argon 池，或原非 Starter/Plus 且含 3P/5H/Argon 时才认定为 Pro。
-            bool isStarterOnlyGemini = !has3pGroupFound && !newQuota5hFraction.HasValue && !hasArgonGroupFound;
+            bool hasPreservedProEvidence = profile.IsPaidSubscription == true ||
+                                           (profile.Quota5hFraction.HasValue && ParseResetUtc(profile.Quota5hResetTime) is { } r5 && r5 > nowUtc) ||
+                                           (profile.Quota3pWeeklyFraction.HasValue && ParseResetUtc(profile.Quota3pWeeklyResetTime) is { } r3w && r3w > nowUtc);
+            bool isStarterOnlyGemini = !has3pGroupFound && !hasGem5h && !hasArgonGroupFound && !hasPreservedProEvidence;
             bool currentlyStarter = profile.SubscriptionTier?.Contains("Starter", StringComparison.OrdinalIgnoreCase) == true;
             bool currentlyPlus = profile.SubscriptionTier?.Contains("Plus", StringComparison.OrdinalIgnoreCase) == true;
             if (hasGeminiGroup && isStarterOnlyGemini && !profile.IsUltra)
@@ -1605,7 +2060,7 @@ public static class AgQuotaService
                 profile.QuotaArgonWeeklyFraction = null;
                 profile.QuotaArgonWeeklyResetTime = null;
             }
-            else if ((has3pGroupFound || newQuota5hFraction.HasValue || hasArgonGroupFound) && !profile.IsUltra)
+            else if ((has3pGroupFound || hasGem5h || hasArgonGroupFound) && !profile.IsUltra)
             {
                 if (currentlyPlus || currentlyStarter)
                 {
@@ -1622,12 +2077,12 @@ public static class AgQuotaService
                         profile.SubscriptionTier = keptTier;
                         profile.Plan = keptTier;
                         profile.IsPaidSubscription = false;
-                        if (!newQuota5hFraction.HasValue)
+                        if (!hasGem5h)
                         {
                             profile.Quota5hFraction = null;
                             profile.Quota5hResetTime = null;
                         }
-                        if (!newQuota3p5hFraction.HasValue)
+                        if (!has3p5h)
                         {
                             profile.Quota3p5hFraction = null;
                             profile.Quota3p5hResetTime = null;
@@ -1641,7 +2096,7 @@ public static class AgQuotaService
                 else if (string.IsNullOrEmpty(profile.SubscriptionTier))
                 {
                     // 仅在 loadCodeAssist 失败导致档位完全未知时，若同时有 Gemini 5H 或 Argon 才暂判为 Pro，否则归为 Starter
-                    var inferredTier = (newQuota5hFraction.HasValue || hasArgonGroupFound) ? "Google AI Pro" : "Starter";
+                    var inferredTier = (hasGem5h || hasArgonGroupFound) ? "Google AI Pro" : "Starter";
                     profile.SubscriptionTier = inferredTier;
                     profile.Plan = inferredTier;
                 }

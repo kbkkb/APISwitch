@@ -481,8 +481,8 @@ VALUES ($ts, $acct, $bucket, $frac, $reset);";
         public long TodayTotalTokens => TodayInTokens + TodayOutTokens;
     }
 
-    /// <summary>查询 Antigravity 单端的今日统计与最新一步速率/首字耗时。</summary>
-    public static AntigravityWidgetStats GetAntigravityWidgetStats(DateTime? localNow = null)
+    /// <summary>查询 Antigravity 单端的今日统计与最新一步速率/首字耗时（传入 accountEmail 时严格限定为该账号，避免切号后桌面悬浮窗混入其他账号用量）。</summary>
+    public static AntigravityWidgetStats GetAntigravityWidgetStats(string? accountEmail = null, DateTime? localNow = null)
     {
         try
         {
@@ -491,6 +491,14 @@ VALUES ($ts, $acct, $bucket, $frac, $reset);";
             var dayStartLocal = new DateTime(now.Year, now.Month, now.Day, 0, 0, 0, DateTimeKind.Local);
             long fromTs = new DateTimeOffset(dayStartLocal.ToUniversalTime()).ToUnixTimeSeconds();
             long toTs = new DateTimeOffset(now.ToUniversalTime().AddMinutes(2)).ToUnixTimeSeconds();
+            long graceTs = new DateTimeOffset(now.ToUniversalTime().AddSeconds(-90)).ToUnixTimeSeconds();
+
+            string normEmail = (accountEmail ?? "").Trim().ToLowerInvariant();
+            bool filterAcct = normEmail.Contains('@');
+            string targetPid = filterAcct ? FormatAntigravityProviderId(normEmail) : "";
+            string acctClause = filterAcct
+                ? " AND (provider_id = $pid OR (provider_id = '' AND ts >= $graceTs))"
+                : "";
 
             using var conn = new SqliteConnection($"Data Source={DbPath}");
             conn.Open();
@@ -500,17 +508,22 @@ VALUES ($ts, $acct, $bucket, $frac, $reset);";
 
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = @"SELECT
+                cmd.CommandText = $@"SELECT
   COALESCE(SUM(in_tokens),0),
   COALESCE(SUM(out_tokens),0),
   COALESCE(SUM(cache_read_tokens),0),
   COALESCE(SUM(requests),0),
   COALESCE(SUM(CASE WHEN duration_ms > 0 THEN out_tokens ELSE 0 END),0),
   COALESCE(SUM(CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END),0)
-FROM usage_events WHERE agent = $ag AND ts >= $from AND ts <= $to;";
+FROM usage_events WHERE agent = $ag AND ts >= $from AND ts <= $to{acctClause};";
                 cmd.Parameters.AddWithValue("$ag", AgentAntigravity);
                 cmd.Parameters.AddWithValue("$from", fromTs);
                 cmd.Parameters.AddWithValue("$to", toTs);
+                if (filterAcct)
+                {
+                    cmd.Parameters.AddWithValue("$pid", targetPid);
+                    cmd.Parameters.AddWithValue("$graceTs", graceTs);
+                }
                 using var r = cmd.ExecuteReader();
                 if (r.Read())
                 {
@@ -531,12 +544,17 @@ FROM usage_events WHERE agent = $ag AND ts >= $from AND ts <= $to;";
 
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = @"SELECT ts, model, out_tokens, duration_ms, ttft_ms
-FROM usage_events WHERE agent = $ag AND ts >= $from AND ts <= $to
+                cmd.CommandText = $@"SELECT ts, model, out_tokens, duration_ms, ttft_ms
+FROM usage_events WHERE agent = $ag AND ts >= $from AND ts <= $to{acctClause}
 ORDER BY ts DESC, id DESC LIMIT 30;";
                 cmd.Parameters.AddWithValue("$ag", AgentAntigravity);
                 cmd.Parameters.AddWithValue("$from", fromTs);
                 cmd.Parameters.AddWithValue("$to", toTs);
+                if (filterAcct)
+                {
+                    cmd.Parameters.AddWithValue("$pid", targetPid);
+                    cmd.Parameters.AddWithValue("$graceTs", graceTs);
+                }
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -566,8 +584,11 @@ ORDER BY ts DESC, id DESC LIMIT 30;";
             if (string.IsNullOrEmpty(lastModel))
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"SELECT model FROM usage_events WHERE agent = $ag AND model <> '' ORDER BY ts DESC, id DESC LIMIT 1;";
+                cmd.CommandText = filterAcct
+                    ? "SELECT model FROM usage_events WHERE agent = $ag AND provider_id = $pid AND model <> '' ORDER BY ts DESC, id DESC LIMIT 1;"
+                    : "SELECT model FROM usage_events WHERE agent = $ag AND model <> '' ORDER BY ts DESC, id DESC LIMIT 1;";
                 cmd.Parameters.AddWithValue("$ag", AgentAntigravity);
+                if (filterAcct) cmd.Parameters.AddWithValue("$pid", targetPid);
                 var obj = cmd.ExecuteScalar();
                 if (obj is string s && !string.IsNullOrWhiteSpace(s))
                     lastModel = s.Trim();
@@ -580,6 +601,9 @@ ORDER BY ts DESC, id DESC LIMIT 30;";
             return new AntigravityWidgetStats(0, 0, 0, 0, 0, 0, "", null, 0);
         }
     }
+
+    public static AntigravityWidgetStats GetAntigravityWidgetStats(DateTime? localNow) =>
+        GetAntigravityWidgetStats(accountEmail: null, localNow: localNow);
 
     /// <summary>汇总指定时间范围（UTC 起止秒）的用量。</summary>
     public static UsageSummary GetSummary(long fromTs, long toTs, string? agentFilter = null)
@@ -1523,8 +1547,9 @@ ORDER BY ts ASC, id ASC;";
                     kv.Value.Sort((a, b) => a.Ts.CompareTo(b.Ts));
             }
 
-            // 2. 构建历史 quota_snapshots 消耗下降窗口
-            var dropIntervals = LoadQuotaDropIntervals(conn, minTs > 0 ? Math.Max(0, minTs - 86400) : 0);
+            // 2. 构建历史 quota_snapshots 消耗下降窗口与分账号快照序列（用于纠正离线切号后旧 app_storage 导致的零扣减错配）
+            var (dropIntervals, snapsByAcctBucket, tightDrops) = LoadQuotaDropIntervalsAndSeries(
+                conn, minTs > 0 ? Math.Max(0, minTs - 86400) : 0);
 
             // 3. 读取在线已确认的活跃账号时间段（合并相邻同账号窗口）
             var sessions = new List<(long StartTs, long EndTs, string Email)>();
@@ -1544,16 +1569,22 @@ ORDER BY ts ASC, id ASC;";
 
             var resolved = new Dictionary<long, string>();
 
-            // 第一遍：直接权威证据归属（前向因果 Stop Hook -> 在线活跃账号会话 -> 配额快照掉电窗口）
+            // 第一遍：直接权威证据归属 + 配额零变/唯一扣减矛盾硬核验
             foreach (var row in candidates)
             {
+                string modelPool = ClassifyAgModelPool(row.Model);
                 string directEmail = ResolveAccountFromHook(hooksByConv, unscopedHooks, parentMap, row.ConvId, row.Ts, sessions);
                 if (string.IsNullOrEmpty(directEmail))
                     directEmail = ResolveAccountFromSessions(sessions, row.Ts, normLiveEmail, nowTs);
                 if (string.IsNullOrEmpty(directEmail) && string.IsNullOrEmpty(row.ExistingEmail))
-                    directEmail = ResolveAccountFromQuotaDrops(dropIntervals, row.Ts, ClassifyAgModelPool(row.Model), sessions);
+                    directEmail = ResolveAccountFromQuotaDrops(dropIntervals, row.Ts, modelPool, sessions);
 
                 string finalDirect = !string.IsNullOrEmpty(directEmail) ? directEmail : row.ExistingEmail;
+                string contradictionFix = ResolveQuotaDropContradiction(
+                    snapsByAcctBucket, tightDrops, row.Ts, modelPool, finalDirect);
+                if (!string.IsNullOrEmpty(contradictionFix))
+                    finalDirect = contradictionFix;
+
                 if (!string.IsNullOrEmpty(finalDirect))
                 {
                     if (!string.Equals(finalDirect, row.ExistingEmail, StringComparison.OrdinalIgnoreCase))
@@ -1645,9 +1676,15 @@ ORDER BY ts ASC, id ASC;";
         }
     }
 
-    private static List<QuotaDropInterval> LoadQuotaDropIntervals(SqliteConnection conn, long minTs = 0)
+    private static (
+        List<QuotaDropInterval> Drops,
+        Dictionary<(string Email, string Bucket), List<(long Ts, double Rem)>> Series,
+        List<QuotaDropInterval> TightDrops) LoadQuotaDropIntervalsAndSeries(SqliteConnection conn, long minTs = 0)
     {
         var intervals = new List<QuotaDropInterval>();
+        var tightDrops = new List<QuotaDropInterval>();
+        var series = new Dictionary<(string Email, string Bucket), List<(long Ts, double Rem)>>();
+
         using var cmd = conn.CreateCommand();
         string tsClause = minTs > 0 ? " AND ts >= $minTs" : "";
         cmd.CommandText = $@"SELECT ts, LOWER(TRIM(account_email)), bucket, remaining_fraction, reset_time
@@ -1671,6 +1708,13 @@ ORDER BY LOWER(TRIM(account_email)) ASC, bucket ASC, ts ASC;";
             long reset = r.GetInt64(4);
 
             if (string.IsNullOrEmpty(email) || !email.Contains('@')) continue;
+            if (bucket.Contains("argon", StringComparison.OrdinalIgnoreCase) && !Models.Profile.ShowArgonQuotaColumn)
+                continue;
+
+            var sKey = (email, bucket);
+            if (!series.TryGetValue(sKey, out var sList))
+                series[sKey] = sList = new List<(long, double)>();
+            sList.Add((ts, rem));
 
             if (hasPrev &&
                 string.Equals(email, prevEmail, StringComparison.Ordinal) &&
@@ -1682,7 +1726,6 @@ ORDER BY LOWER(TRIM(account_email)) ASC, bucket ASC, ts ASC;";
                     double delta = 0;
                     if (prevReset > 0 && reset > prevReset + 180)
                     {
-                        // 跨过了周期重置且新周期已经产生消耗
                         if (rem < 0.9995)
                             delta = 1.0 - rem;
                     }
@@ -1693,7 +1736,10 @@ ORDER BY LOWER(TRIM(account_email)) ASC, bucket ASC, ts ASC;";
 
                     if (delta > 0.00005)
                     {
-                        intervals.Add(new QuotaDropInterval(prevTs, ts, email, ClassifyQuotaBucketPool(bucket), delta));
+                        string pool = ClassifyQuotaBucketPool(bucket);
+                        intervals.Add(new QuotaDropInterval(prevTs, ts, email, pool, delta));
+                        if (dt <= 2400 && delta >= 0.004)
+                            tightDrops.Add(new QuotaDropInterval(prevTs, ts, email, pool, delta));
                     }
                 }
             }
@@ -1707,7 +1753,85 @@ ORDER BY LOWER(TRIM(account_email)) ASC, bucket ASC, ts ASC;";
         }
 
         intervals.Sort((a, b) => a.StartTs.CompareTo(b.StartTs));
-        return intervals;
+        tightDrops.Sort((a, b) => a.StartTs.CompareTo(b.StartTs));
+        return (intervals, series, tightDrops);
+    }
+
+    /// <summary>
+    /// 物理配额矛盾纠偏：当某步骤因旧缓存/滞后文件被归属给账号 Y，但账号 Y 在覆盖该时刻的配额轮询中消耗严格为 0%，
+    /// 同时全局有且仅有唯一账号 X 在同一配额池发生了显著扣减（&gt;=0.4%），则修正为真实扣费账号 X。
+    /// </summary>
+    private static string ResolveQuotaDropContradiction(
+        Dictionary<(string Email, string Bucket), List<(long Ts, double Rem)>> series,
+        List<QuotaDropInterval> tightDrops,
+        long ts,
+        string modelPool,
+        string preliminaryEmail)
+    {
+        if (tightDrops.Count == 0 || string.IsNullOrEmpty(modelPool)) return "";
+
+        string? soleDropper = null;
+        foreach (var d in tightDrops)
+        {
+            if (d.StartTs - 20 > ts) break;
+            if (d.EndTs + 20 < ts) continue;
+            if (!string.Equals(d.Pool, modelPool, StringComparison.Ordinal)) continue;
+            if (soleDropper == null)
+                soleDropper = d.Email;
+            else if (!string.Equals(soleDropper, d.Email, StringComparison.OrdinalIgnoreCase))
+                return ""; // 同一时刻有两个账号同时扣减（双开场景），不做强制覆盖
+        }
+
+        if (string.IsNullOrEmpty(soleDropper)) return "";
+        if (string.Equals(soleDropper, preliminaryEmail, StringComparison.OrdinalIgnoreCase)) return "";
+        if (string.IsNullOrEmpty(preliminaryEmail)) return soleDropper;
+
+        // 验证原归属账号 preliminaryEmail 在覆盖 ts 的轮询窗口内是否确实“在线被轮询且配额纹丝不动”
+        string[] buckets = modelPool == "3p"
+            ? new[] { "3p-5h", "3p-weekly" }
+            : new[] { "gemini-5h", "gemini-weekly" };
+
+        bool coveredByPoll = false;
+        foreach (var bkt in buckets)
+        {
+            if (!series.TryGetValue((preliminaryEmail.ToLowerInvariant(), bkt), out var lst) || lst.Count < 2)
+                continue;
+
+            int idx = LowerBoundSnap(lst, ts);
+            int start = Math.Max(1, idx - 2);
+            int end = Math.Min(lst.Count - 1, idx + 2);
+            for (int j = start; j <= end; j++)
+            {
+                var (t0, r0) = lst[j - 1];
+                var (t1, r1) = lst[j];
+                long dt = t1 - t0;
+                if (dt <= 0 || dt > 3600) continue;
+
+                if (t0 - 60 <= ts && ts <= t1 + 60)
+                    coveredByPoll = true;
+
+                if (t1 >= ts - 180 && t0 <= ts + 360)
+                {
+                    // 只要原账号在该时间段附近有任何微小扣减或周期重置跳变，均尊重原归属不覆盖
+                    if ((r0 - r1) >= 0.0005 || (r1 - r0) >= 0.05)
+                        return "";
+                }
+            }
+        }
+
+        return coveredByPoll ? soleDropper : "";
+    }
+
+    private static int LowerBoundSnap(List<(long Ts, double Rem)> list, long targetTs)
+    {
+        int lo = 0, hi = list.Count;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (list[mid].Ts < targetTs) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
 
     private static string ClassifyQuotaBucketPool(string bucket) =>
@@ -1911,11 +2035,20 @@ ORDER BY LOWER(TRIM(account_email)) ASC, bucket ASC, ts ASC;";
             return prev.Value.Email;
         }
 
-        // 若步骤位于对话最新尾部且距当前时刻很近（正在进行的活跃回合），且与当前实际登录账号不一致，绝不盲目延续旧账号
-        if (!next.HasValue && (nowTs - ts) <= 7200 && !string.IsNullOrEmpty(liveEmail) &&
-            prev.HasValue && !string.Equals(prev.Value.Email, liveEmail, StringComparison.OrdinalIgnoreCase))
+        // 若步骤位于对话最新尾部：
+        // 1) 与当前实际登录账号不一致时，绝不延续旧账号；
+        // 2) 距同一会话上一步已间隔超过 15 分钟（属于新一轮独立提问，期间可能已在 IDE 内切号），不跨空白期盲目继承旧账号。
+        if (!next.HasValue && prev.HasValue)
         {
-            return "";
+            if ((nowTs - ts) <= 7200 && !string.IsNullOrEmpty(liveEmail) &&
+                !string.Equals(prev.Value.Email, liveEmail, StringComparison.OrdinalIgnoreCase))
+            {
+                return "";
+            }
+            if ((ts - prev.Value.Ts) > 900)
+            {
+                return "";
+            }
         }
 
         int lo = LowerBound(list, ts - 7200);

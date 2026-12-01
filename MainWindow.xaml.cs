@@ -45,12 +45,17 @@ public partial class MainWindow : Window
 
     System.Windows.Threading.DispatcherTimer? _agQuotaTimer;
     bool _isRefreshingAgQuotas = false;
+    Task? _activeAgQuotaRefreshTask;
     DateTime _lastAgQuotaRefreshUtc = DateTime.MinValue;
     CancellationTokenSource? _batchCts;
     System.Windows.Forms.NotifyIcon? _notifyIcon;
     bool _isExiting = false;
+    bool _isClosingWindow = false;
     bool _trayTransition = false;
     ProviderDialog? _activeProviderDialog;
+
+    internal bool IsShuttingDownOrClosing =>
+        _isExiting || _isClosingWindow || App.IsSessionShuttingDown || App.IsHeadlessDiagnosticMode;
 
     public MainWindow()
     {
@@ -80,6 +85,7 @@ public partial class MainWindow : Window
                 await System.Threading.Tasks.Task.Delay(1500);
                 UsageStorage.CleanupOldData();
                 UsageScanner.ScanAll();
+                await Dispatcher.InvokeAsync(RefreshFloatingWidgetUsageStatsNow);
             });
             LocalProxyServer.StateChanged += () => Dispatcher.BeginInvoke(new Action(UpdateRouterUI));
             I18nService.LanguageChanged += () =>
@@ -94,12 +100,15 @@ public partial class MainWindow : Window
             };
             RefreshAll();
             UpdateRouterUI();
-            if (AppSettingsService.Current.AutoCheckUpdate)
+            if (!App.IsHeadlessDiagnosticMode && AppSettingsService.Current.AutoCheckUpdate)
             {
                 _ = CheckUpdateSilentAsync();
             }
             InitAgQuotaTimer();
-            InitTrayIcon();
+            if (!App.IsHeadlessDiagnosticMode)
+            {
+                InitTrayIcon();
+            }
             InitFloatingWidget();
             InitBusyWatchdog();
             App.LogStartup("MainWindow Loaded: finished");
@@ -142,9 +151,10 @@ public partial class MainWindow : Window
 
     void InitAgQuotaTimer()
     {
+        if (App.IsHeadlessDiagnosticMode) return;
         _agQuotaTimer = new System.Windows.Threading.DispatcherTimer
         {
-            Interval = TimeSpan.FromSeconds(60)
+            Interval = TimeSpan.FromSeconds(30)
         };
         _agQuotaTimer.Tick += (_, _) =>
         {
@@ -153,11 +163,11 @@ public partial class MainWindow : Window
             bool widgetActive = AppSettingsService.Current.FloatingWidgetEnabled
                 && _floatingWidget is { IsVisible: true };
             var elapsed = DateTime.UtcNow - _lastAgQuotaRefreshUtc;
-            if (visibleOnAg)
+            if (visibleOnAg && elapsed >= TimeSpan.FromSeconds(45))
             {
                 _ = RefreshAllAgQuotasAsync(silent: true, activeOnly: false);
             }
-            else if ((widgetActive && elapsed >= TimeSpan.FromMinutes(2)) || elapsed >= TimeSpan.FromMinutes(5))
+            else if ((widgetActive && elapsed >= TimeSpan.FromSeconds(55)) || elapsed >= TimeSpan.FromMinutes(4))
             {
                 _ = RefreshAllAgQuotasAsync(silent: true, activeOnly: true);
             }

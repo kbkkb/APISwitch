@@ -218,8 +218,13 @@
     <sys:String x:Key="Ag.BatchCancelBtn">取消批量</sys:String>
     <sys:String x:Key="Ag.BatchActivateTip">以安全防风控策略（真实指纹 + 拟人化延迟）激活账号限额并测通可用性</sys:String>
     <sys:String x:Key="Ag.LaunchIdeBtn">启动 IDE</sys:String>
-    <sys:String x:Key="Ag.ImportToolsBtn">从 Tools 导入</sys:String>
-    <sys:String x:Key="Ag.ImportToolsTip">从 Antigravity Tools 一键导入全部历史账号和配额</sys:String>
+    <sys:String x:Key="Ag.ImportToolsBtn">导入账号</sys:String>
+    <sys:String x:Key="Ag.ImportToolsTip">从跨设备导出的 JSON 备份文件或本机 Antigravity Tools 导入账号</sys:String>
+    <sys:String x:Key="Ag.ExportJsonBtn">导出 JSON</sys:String>
+    <sys:String x:Key="Ag.ExportJsonTip">将全部账号凭据导出为通用 JSON 文件（支持其他设备的 APISwitch 或 Antigravity Tools 直接导入）</sys:String>
+    <sys:String x:Key="Ag.ImportFromFileMenu">📄 选择 JSON 备份文件导入…</sys:String>
+    <sys:String x:Key="Ag.ImportFromToolsMenu">🛠 从本机 Antigravity Tools 导入</sys:String>
+    <sys:String x:Key="Ag.ExportSingleMenu">📤 导出此账号 JSON…</sys:String>
     <sys:String x:Key="Ag.RefreshTip">一键静默刷新所有账号的最新配额与状态</sys:String>
     <sys:String x:Key="Ag.AutoRestartCheck">切换后自动重启 IDE</sys:String>
     <sys:String x:Key="Ag.SwitchBtn">切换账户</sys:String>
@@ -238,8 +243,8 @@
     <sys:String x:Key="Ag.ArgonSharedWithGemini">与 Gemini 共享</sys:String>
     <sys:String x:Key="Ag.ArgonNotAvailable">无独立额度</sys:String>
     <sys:String x:Key="Ag.EmptyTitle">还没有账号存档</sys:String>
-    <sys:String x:Key="Ag.EmptyDesc">可直接从 Antigravity Tools 导入账号，或在网页端登录新 Google 账号</sys:String>
-    <sys:String x:Key="Ag.EmptyImport">📥 从 Tools 导入</sys:String>
+    <sys:String x:Key="Ag.EmptyDesc">可导入已备份的账号 JSON 文件，或在网页端登录新 Google 账号</sys:String>
+    <sys:String x:Key="Ag.EmptyImport">📥 导入账号 JSON</sys:String>
     <sys:String x:Key="Ag.EmptyLogin">🌐 网页登录新账号</sys:String>
 
     <!-- ==================== Codex / Claude / Desktop / OpenCode / Pi Tabs ==================== -->
@@ -276,10 +281,14 @@
     <sys:String x:Key="Msg.UnlistedEndpointFmt">未收录的端点: {0}</sys:String>
     <sys:String x:Key="Msg.UnlistedGatewayFmt">未收录的网关: {0}</sys:String>
     <sys:String x:Key="Msg.UnlistedProviderFmt">未收录的供应商: {0}</sys:String>
-    <sys:String x:Key="Msg.AgImporting">正在从 Antigravity Tools 导入账号及配额…</sys:String>
+    <sys:String x:Key="Msg.AgImporting">正在导入 Antigravity 账号及配额…</sys:String>
     <sys:String x:Key="Msg.AgImportedFmt">已成功导入 {0} 个账号与最新配额</sys:String>
     <sys:String x:Key="Msg.AgImportNone">未在 Antigravity Tools 中找到可用账号</sys:String>
+    <sys:String x:Key="Msg.AgImportFileNone">所选 JSON 文件中未识别到有效账号凭据</sys:String>
     <sys:String x:Key="Msg.AgImportFailFmt">导入异常: {0}</sys:String>
+    <sys:String x:Key="Msg.AgExportEmpty">当前没有账号存档可供导出</sys:String>
+    <sys:String x:Key="Msg.AgExportedFmt">已导出 {0} 个账号至 {1}</sys:String>
+    <sys:String x:Key="Msg.AgExportFailFmt">导出失败: {0}</sys:String>
     <sys:String x:Key="Msg.AgLoginBusy">正在打开浏览器进行 Google 授权…</sys:String>
     <sys:String x:Key="Msg.AgLoginOkFmt">Google 账号 {0} 授权成功并已存档！</sys:String>
     <sys:String x:Key="Msg.AgLoginCanceled">已取消登录或授权超时</sys:String>
@@ -884,7 +893,7 @@
     <sys:String x:Key="AgInsight.ColEstRemain">预计剩余可用</sys:String>
     <sys:String x:Key="AgInsight.ColResetTime">精确重置时间 / 状态</sys:String>
     <sys:String x:Key="AgInsight.BadgeMeasured">实测反推</sys:String>
-    <sys:String x:Key="AgInsight.BadgeTierRef">档位参考</sys:String>
+    <sys:String x:Key="AgInsight.BadgeTierRef">待消费实测</sys:String>
     <sys:String x:Key="AgInsight.StandbyNotStarted">满额待命未激活</sys:String>
     <sys:String x:Key="AgInsight.PoolGem5h">Gemini · 5H 动态限额</sys:String>
     <sys:String x:Key="AgInsight.PoolGemWeekly">Gemini · 7天周限额</sys:String>
@@ -950,4 +959,9 @@
     <sys:String x:Key="Usage.TipMultiProvFmt">{0} 等 {1} 个供应商</sys:String>
     <sys:String x:Key="Usage.TipRowFootFmt">新增输入 {0} · 缓存命中 {1} · 输出 {2}</sys:String>
     <sys:String x:Key="Usage.TipRowCostFmt">本项消耗 {0}</sys:String>
+    <sys:String x:Key="Ag.BlockedByWeekly">周限已尽</sys:String>
+    <sys:String x:Key="Ag.BlockedByWeeklyTipFmt">周基础限额已用尽，5H 动态限额受周限封顶暂不可用（预计 {0} 随周限恢复）</sys:String>
+    <sys:String x:Key="Ag.BlockedByWeeklyNoTimeTip">周基础限额已用尽，5H 动态限额受周限封顶暂不可用</sys:String>
+    <sys:String x:Key="AgInsight.PoolBlockedByWeeklyFmt">周限已尽 · {0}</sys:String>
+    <sys:String x:Key="AgInsight.PoolBlockedByWeeklyNoTime">周限已尽</sys:String>
 </ResourceDictionary>

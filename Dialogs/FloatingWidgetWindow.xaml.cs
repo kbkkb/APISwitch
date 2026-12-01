@@ -17,13 +17,16 @@ namespace APISwitch.Dialogs;
 
 public partial class FloatingWidgetWindow : Window
 {
-    private readonly MainWindow _mainWindow;
+    private readonly MainWindow? _mainWindow;
     private List<Profile> _profiles = new();
     private UsageStorage.AntigravityWidgetStats _stats = new(0, 0, 0, 0, 0, 0, "", null, 0);
 
     private bool _isExpanded;
     private bool _isModelsOpen;
     private bool _forceClosing;
+    private bool _isExplicitlyHidden;
+    private bool _hwndCreated;
+    private IntPtr _hwnd;
     private bool _isTransitioningExpand;
 
     // 不可变边缘锚点（仅在首次初始化、用户拖拽松手或手动重置时更新，任何自动布局/冷启动宽度变化均只读使用）
@@ -82,6 +85,8 @@ public partial class FloatingWidgetWindow : Window
         _mainWindow = mainWindow;
         Loaded += OnWidgetLoaded;
         SizeChanged += OnWidgetSizeChanged;
+        StateChanged += OnWidgetStateChanged;
+        Closed += (_, _) => _hwnd = IntPtr.Zero;
     }
 
     static MediaBrush FreezeBrush(byte r, byte g, byte b)
@@ -97,13 +102,67 @@ public partial class FloatingWidgetWindow : Window
     [DllImport("user32.dll")]
     internal static extern bool IsWindowEnabled(IntPtr hWnd);
 
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    internal static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    internal static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll")]
+    internal static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
     internal static void SimulateModalDisableForTest(IntPtr hWnd) => EnableWindow(hWnd, false);
 
+    internal static bool HasTopmostExStyle(IntPtr hWnd) =>
+        hWnd != IntPtr.Zero && ((GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64() & WS_EX_TOPMOST) != 0);
+
     private const int WM_ENABLE = 0x000A;
+    private const int WM_SHOWWINDOW = 0x0018;
+    private const int WM_SETTINGCHANGE = 0x001A;
+    private const int WM_DISPLAYCHANGE = 0x007E;
+    private const int WM_SYSCOMMAND = 0x0112;
+    private const int WM_DPICHANGED = 0x02E0;
+    private const int SC_MINIMIZE = 0xF020;
+
+    private const int GWL_EXSTYLE = -20;
+    private const long WS_EX_TOPMOST = 0x00000008L;
+    private const long WS_EX_TOOLWINDOW = 0x00000080L;
+
+    internal static readonly IntPtr HWND_TOPMOST = new(-1);
+    internal static readonly IntPtr HWND_NOTOPMOST = new(-2);
+    internal const uint SWP_NOSIZE = 0x0001;
+    internal const uint SWP_NOMOVE = 0x0002;
+    internal const uint SWP_NOACTIVATE = 0x0010;
+    internal const uint SWP_SHOWWINDOW = 0x0040;
+    internal const int SW_HIDE = 0;
+    private const int SW_SHOWNOACTIVATE = 4;
+
+    public bool IsHwndDestroyed => _hwndCreated && (_hwnd == IntPtr.Zero || !IsWindow(_hwnd));
+
+    private bool IsHostShuttingDown =>
+        App.IsSessionShuttingDown || (_mainWindow != null && _mainWindow.IsShuttingDownOrClosing);
+
+    public void SetExplicitlyHidden(bool hidden) => _isExplicitlyHidden = hidden;
 
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
+        _hwnd = new WindowInteropHelper(this).Handle;
+        _hwndCreated = _hwnd != IntPtr.Zero;
+        if (_hwnd != IntPtr.Zero)
+        {
+            long exStyle = GetWindowLongPtr(_hwnd, GWL_EXSTYLE).ToInt64();
+            SetWindowLongPtr(_hwnd, GWL_EXSTYLE, new IntPtr(exStyle | WS_EX_TOOLWINDOW | WS_EX_TOPMOST));
+        }
         if (PresentationSource.FromVisual(this) is HwndSource hwndSource)
         {
             hwndSource.AddHook(WndProcKeepWidgetEnabled);
@@ -111,11 +170,13 @@ public partial class FloatingWidgetWindow : Window
         EnsureAnchorLoaded();
         RootGrid.Measure(new WpfSize(double.PositiveInfinity, double.PositiveInfinity));
         ApplyAnchorPosition();
+        EnsureAliveAndTopmost();
     }
 
     /// <summary>
-    /// 拦截 WPF ShowDialog() 对同线程所有窗口广播的 EnableWindow(FALSE)，
-    /// 确保无论打开任何模态弹窗（定价中心、设置等），桌面悬浮窗始终保持可点击响应。
+    /// 1) 拦截 WPF ShowDialog() 广播的 EnableWindow(FALSE)，确保模态弹窗开启期间悬浮窗始终可点；
+    /// 2) 拦截 Win+M / SC_MINIMIZE，防止无任务栏按钮的悬浮窗被系统最小化后无法找回；
+    /// 3) 监听显示器热插拔、分辨率/DPI 变更与外部隐藏信号，在开启状态下自动无感恢复置顶与屏幕内坐标。
     /// </summary>
     private IntPtr WndProcKeepWidgetEnabled(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
@@ -125,7 +186,98 @@ public partial class FloatingWidgetWindow : Window
             handled = true;
             return IntPtr.Zero;
         }
+
+        if (msg == WM_SYSCOMMAND && (wParam.ToInt64() & 0xFFF0L) == SC_MINIMIZE && !_isExplicitlyHidden && !_forceClosing)
+        {
+            handled = true;
+            return IntPtr.Zero;
+        }
+
+        if ((msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED || msg == WM_SETTINGCHANGE) &&
+            !_isExplicitlyHidden && !_forceClosing && !IsHostShuttingDown)
+        {
+            _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+            {
+                if (!_isExplicitlyHidden && !_forceClosing && !IsHostShuttingDown)
+                {
+                    ApplyAnchorPosition();
+                    EnsureAliveAndTopmost();
+                }
+            }));
+        }
+        else if (msg == WM_SHOWWINDOW && wParam == IntPtr.Zero &&
+                 !_isExplicitlyHidden && !_forceClosing && !IsHostShuttingDown)
+        {
+            _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+            {
+                if (!_isExplicitlyHidden && !_forceClosing && !IsHostShuttingDown &&
+                    AppSettingsService.Current.FloatingWidgetEnabled)
+                {
+                    EnsureAliveAndTopmost();
+                }
+            }));
+        }
+
         return IntPtr.Zero;
+    }
+
+    void OnWidgetStateChanged(object? sender, EventArgs e)
+    {
+        if (WindowState == WindowState.Minimized && !_isExplicitlyHidden && !_forceClosing)
+        {
+            WindowState = WindowState.Normal;
+            EnsureAliveAndTopmost();
+        }
+    }
+
+    /// <summary>
+    /// 无焦点抢占（SWP_NOACTIVATE）自愈守护：恢复被最小化/隐藏的窗口、重申 HWND_TOPMOST 置顶位（穿透 Win+D WorkerW 与全屏切出后的 Z 序丢失），并将越界坐标拉回当前有效屏幕工作区。
+    /// </summary>
+    public void EnsureAliveAndTopmost()
+    {
+        if (_isExplicitlyHidden || _forceClosing || IsHostShuttingDown)
+            return;
+
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
+
+        if (_mainWindow != null && Opacity < 0.99)
+            Opacity = 1.0;
+
+        if (Visibility != Visibility.Visible)
+            Visibility = Visibility.Visible;
+
+        if (!_capsuleDragging && !_expandedDragging && _anchorInitialized)
+        {
+            double w = ActualWidth > 0 ? ActualWidth : RootGrid.DesiredSize.Width;
+            double h = ActualHeight > 0 ? ActualHeight : RootGrid.DesiredSize.Height;
+            if (w > 0 && h > 0)
+            {
+                var wa = GetWorkAreaForAnchor(Left, Top, w, h);
+                bool outOfBounds = double.IsNaN(Left) || double.IsNaN(Top) ||
+                                   double.IsInfinity(Left) || double.IsInfinity(Top) ||
+                                   Left < wa.Left - 12 || Left > wa.Right - Math.Min(w, 40) + 12 ||
+                                   Top < wa.Top - 12 || Top > wa.Bottom - Math.Min(h, 24) + 12;
+                if (outOfBounds)
+                    ApplyAnchorPosition();
+            }
+        }
+
+        var hwnd = _hwnd != IntPtr.Zero ? _hwnd : new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero && IsWindow(hwnd))
+        {
+            _hwnd = hwnd;
+            _hwndCreated = true;
+            long exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+            if ((exStyle & WS_EX_TOOLWINDOW) == 0)
+                SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(exStyle | WS_EX_TOOLWINDOW));
+
+            if (!IsWindowVisible(hwnd))
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            Topmost = true;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
     }
 
     void OnWidgetLoaded(object sender, RoutedEventArgs e)
@@ -146,16 +298,19 @@ public partial class FloatingWidgetWindow : Window
 
     public void PrepareForHide()
     {
+        _isExplicitlyHidden = true;
         if (_isExpanded)
             SetExpanded(false);
     }
 
     public void RestoreAfterShow()
     {
+        _isExplicitlyHidden = false;
         EnsureAnchorLoaded();
         RootGrid.Measure(new WpfSize(double.PositiveInfinity, double.PositiveInfinity));
         UpdateLayout();
         ApplyAnchorPosition();
+        EnsureAliveAndTopmost();
     }
 
     public void ForceClose()
@@ -166,7 +321,7 @@ public partial class FloatingWidgetWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (!_forceClosing)
+        if (!_forceClosing && !IsHostShuttingDown && _mainWindow != null)
         {
             e.Cancel = true;
             _mainWindow.SetFloatingWidgetEnabled(false, showToast: true);
@@ -174,6 +329,8 @@ public partial class FloatingWidgetWindow : Window
         }
         base.OnClosing(e);
     }
+
+    public void RefreshLiveVisuals() => RenderAll();
 
     public void UpdateProfiles(IEnumerable<Profile> profiles)
     {
@@ -244,11 +401,11 @@ public partial class FloatingWidgetWindow : Window
             bool hasGem5h = active.IsProTier || active.Quota5hFraction.HasValue;
             bool has3p5h = active.IsProTier || active.Quota3p5hFraction.HasValue;
 
-            // 胶囊双维度文本：5h + 周限
+            // 胶囊双维度文本：5h + 周限（周限归零时 EffectiveQuota5hFraction 自动封顶为 0%，避免胶囊误显 G 100%）
             if (hasGem5h)
             {
                 CapsuleGemPrimaryText.Text = $"G {active.Quota5hPercentText}";
-                CapsuleGemPrimaryText.Foreground = GetFractionBrush(active.Quota5hFraction, BrushGemBlue);
+                CapsuleGemPrimaryText.Foreground = GetFractionBrush(active.EffectiveQuota5hFraction, BrushGemBlue);
                 if (active.QuotaWeeklyFraction.HasValue)
                 {
                     CapsuleGemWeekText.Text = "· " + I18nService.F("Widget.ShortWeekFmt", active.QuotaWeeklyPercentText);
@@ -270,7 +427,7 @@ public partial class FloatingWidgetWindow : Window
             if (has3p5h)
             {
                 CapsuleClaudePrimaryText.Text = $"C {active.Quota3p5hPercentText}";
-                CapsuleClaudePrimaryText.Foreground = GetFractionBrush(active.Quota3p5hFraction, BrushClaudeViolet);
+                CapsuleClaudePrimaryText.Foreground = GetFractionBrush(active.EffectiveQuota3p5hFraction, BrushClaudeViolet);
                 if (active.Quota3pWeeklyFraction.HasValue)
                 {
                     CapsuleClaudeWeekText.Text = "· " + I18nService.F("Widget.ShortWeekFmt", active.Quota3pWeeklyPercentText);
@@ -290,9 +447,9 @@ public partial class FloatingWidgetWindow : Window
             }
 
             double? minFrac = MinNonNull(
-                hasGem5h ? active.Quota5hFraction : null,
+                hasGem5h ? active.EffectiveQuota5hFraction : null,
                 active.QuotaWeeklyFraction,
-                has3p5h ? active.Quota3p5hFraction : null,
+                has3p5h ? active.EffectiveQuota3p5hFraction : null,
                 active.Quota3pWeeklyFraction);
             CapsuleStatusDot.Fill = active.QuotaExhausted || (minFrac.HasValue && minFrac.Value <= 0.02)
                 ? BrushRed
@@ -303,14 +460,14 @@ public partial class FloatingWidgetWindow : Window
             Claude5hBlock.Visibility = has3p5h ? Visibility.Visible : Visibility.Collapsed;
 
             SetPoolVisual(Gem5hPctText, Gem5hCdBadge, Gem5hCdText, Gem5hBar,
-                active.Quota5hFraction, active.Quota5hPercentText, active.Quota5hCountdown,
+                active.EffectiveQuota5hFraction, active.Quota5hPercentText, active.Quota5hCountdown,
                 active.Quota5hCountdownBg, active.Quota5hCountdownFg, BrushGreen);
             SetPoolVisual(GemWeekPctText, GemWeekCdBadge, GemWeekCdText, GemWeekBar,
                 active.QuotaWeeklyFraction, active.QuotaWeeklyPercentText, active.QuotaWeeklyCountdown,
                 active.QuotaWeeklyCountdownBg, active.QuotaWeeklyCountdownFg, BrushAccent);
 
             SetPoolVisual(Claude5hPctText, Claude5hCdBadge, Claude5hCdText, Claude5hBar,
-                active.Quota3p5hFraction, active.Quota3p5hPercentText, active.Quota3p5hCountdown,
+                active.EffectiveQuota3p5hFraction, active.Quota3p5hPercentText, active.Quota3p5hCountdown,
                 active.Quota3p5hCountdownBg, active.Quota3p5hCountdownFg, BrushGreen);
             SetPoolVisual(ClaudeWeekPctText, ClaudeWeekCdBadge, ClaudeWeekCdText, ClaudeWeekBar,
                 active.Quota3pWeeklyFraction, active.Quota3pWeeklyPercentText, active.Quota3pWeeklyCountdown,
@@ -382,9 +539,9 @@ public partial class FloatingWidgetWindow : Window
                 : $"C {(pHas3p5h ? p.Quota3p5hPercentText : p.Quota3pWeeklyPercentText)}";
 
             var minF = MinNonNull(
-                pHasGem5h ? p.Quota5hFraction : null,
+                pHasGem5h ? p.EffectiveQuota5hFraction : null,
                 p.QuotaWeeklyFraction,
-                pHas3p5h ? p.Quota3p5hFraction : null,
+                pHas3p5h ? p.EffectiveQuota3p5hFraction : null,
                 p.Quota3pWeeklyFraction);
             var dot = p.IsCurrent
                 ? BrushGreen
@@ -801,15 +958,15 @@ public partial class FloatingWidgetWindow : Window
         var itemStyle = (Style)FindResource("WidgetMenuItemStyle");
 
         var miRefresh = new System.Windows.Controls.MenuItem { Header = I18nService.T("Widget.RefreshTip"), Style = itemStyle };
-        miRefresh.Click += async (_, _) => await _mainWindow.RefreshFromFloatingWidgetAsync();
+        miRefresh.Click += async (_, _) => { if (_mainWindow != null) await _mainWindow.RefreshFromFloatingWidgetAsync(); };
         menu.Items.Add(miRefresh);
 
         var miUsage = new System.Windows.Controls.MenuItem { Header = I18nService.T("Widget.OpenUsageTip"), Style = itemStyle };
-        miUsage.Click += (_, _) => _mainWindow.OpenAntigravityUsageMonitorFromWidget();
+        miUsage.Click += (_, _) => _mainWindow?.OpenAntigravityUsageMonitorFromWidget();
         menu.Items.Add(miUsage);
 
         var miMain = new System.Windows.Controls.MenuItem { Header = I18nService.T("Widget.OpenMainTip"), Style = itemStyle };
-        miMain.Click += (_, _) => _mainWindow.RestoreAndActivate();
+        miMain.Click += (_, _) => _mainWindow?.RestoreAndActivate();
         menu.Items.Add(miMain);
 
         var miResetPos = new System.Windows.Controls.MenuItem { Header = I18nService.T("Widget.ResetPosition"), Style = itemStyle };
@@ -824,7 +981,7 @@ public partial class FloatingWidgetWindow : Window
             Style = itemStyle,
             Foreground = BrushRed
         };
-        miHide.Click += (_, _) => _mainWindow.SetFloatingWidgetEnabled(false, showToast: true);
+        miHide.Click += (_, _) => _mainWindow?.SetFloatingWidgetEnabled(false, showToast: true);
         menu.Items.Add(miHide);
 
         menu.IsOpen = true;
@@ -833,17 +990,18 @@ public partial class FloatingWidgetWindow : Window
 
     async void OnRefreshClick(object sender, RoutedEventArgs e)
     {
-        await _mainWindow.RefreshFromFloatingWidgetAsync();
+        if (_mainWindow != null)
+            await _mainWindow.RefreshFromFloatingWidgetAsync();
     }
 
     void OnOpenUsageClick(object sender, RoutedEventArgs e)
     {
-        _mainWindow.OpenAntigravityUsageMonitorFromWidget();
+        _mainWindow?.OpenAntigravityUsageMonitorFromWidget();
     }
 
     void OnOpenMainClick(object sender, RoutedEventArgs e)
     {
-        _mainWindow.RestoreAndActivate();
+        _mainWindow?.RestoreAndActivate();
     }
 
     void OnCollapseClick(object sender, RoutedEventArgs e)
@@ -860,7 +1018,7 @@ public partial class FloatingWidgetWindow : Window
     async void OnSwitchAccountClick(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not WidgetAccountRow row) return;
-        if (row.IsCurrent) return;
+        if (row.IsCurrent || _mainWindow == null) return;
         await _mainWindow.SwitchProfileFromWidgetAsync(row.Profile);
     }
 }

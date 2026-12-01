@@ -66,6 +66,16 @@ public class Profile : INotifyPropertyChanged
     // Quota Updated Time
     public DateTime? QuotaUpdatedAt { get; set; }
 
+    // Transient reconciliation markers (used within a single refresh pipeline, never persisted)
+    [JsonIgnore]
+    internal bool LastSummaryGemWeeklyStandbyPulledDown { get; set; }
+    [JsonIgnore]
+    internal bool LastSummary3pWeeklyStandbyPulledDown { get; set; }
+    [JsonIgnore]
+    internal bool LastSummaryArgonWeeklyStandbyPulledDown { get; set; }
+    [JsonIgnore]
+    internal bool LastReconcilePulledStandbyDown { get; set; }
+
     // Per-model detailed quotas (populated by fetchAvailableModels)
     public List<AgModelQuotaInfo>? ModelQuotas
     {
@@ -570,6 +580,43 @@ public class Profile : INotifyPropertyChanged
     static readonly System.Windows.Media.Brush ExhaustedBadgeBg = CreateFrozenBrush(0xFE, 0xF3, 0xC7);
     static readonly System.Windows.Media.Brush ActiveBadgeFg = CreateFrozenBrush(0x03, 0x69, 0xA1);
     static readonly System.Windows.Media.Brush ActiveBadgeBg = CreateFrozenBrush(0xE0, 0xF2, 0xFE);
+    static readonly System.Windows.Media.Brush BarGreenFg = CreateFrozenBrush(0x16, 0xA3, 0x4A);
+    static readonly System.Windows.Media.Brush BarEmeraldFg = CreateFrozenBrush(0x10, 0xB9, 0x81);
+    static readonly System.Windows.Media.Brush BarIndigoFg = CreateFrozenBrush(0x4F, 0x46, 0xE5);
+    static readonly System.Windows.Media.Brush BarVioletFg = CreateFrozenBrush(0x7C, 0x3AED / 256 == 0 ? (byte)0x3A : (byte)0x3A, 0xED);
+    static readonly System.Windows.Media.Brush BarAmberFg = CreateFrozenBrush(0xD9, 0x77, 0x06);
+    static readonly System.Windows.Media.Brush BarRedFg = CreateFrozenBrush(0xDC, 0x26, 0x26);
+
+    static System.Windows.Media.Brush ResolveQuotaLevelBrush(double? fraction, System.Windows.Media.Brush healthyBrush)
+    {
+        if (!fraction.HasValue) return MutedBadgeFg;
+        if (fraction.Value <= 0.02) return BarRedFg;
+        if (fraction.Value <= 0.15) return BarAmberFg;
+        return healthyBrush;
+    }
+
+    [JsonIgnore]
+    public bool IsGeminiWeeklyExhausted => QuotaWeeklyFraction.HasValue && QuotaWeeklyFraction.Value <= 0.005;
+
+    [JsonIgnore]
+    public bool Is3pWeeklyExhausted => Quota3pWeeklyFraction.HasValue && Quota3pWeeklyFraction.Value <= 0.005;
+
+    [JsonIgnore]
+    public bool IsArgonWeeklyExhausted => QuotaArgonWeeklyFraction.HasValue && QuotaArgonWeeklyFraction.Value <= 0.005;
+
+    /// <summary>受 7 天周限额封顶后的实际有效 Gemini 5H 剩余比例（周限归零时 5H 无论接口返回多少均锁定为 0%）。</summary>
+    [JsonIgnore]
+    public double? EffectiveQuota5hFraction =>
+        IsGeminiWeeklyExhausted ? 0.0 : Quota5hFraction;
+
+    /// <summary>受 7 天周限额封顶后的实际有效 Claude/GPT 5H 剩余比例。</summary>
+    [JsonIgnore]
+    public double? EffectiveQuota3p5hFraction =>
+        Is3pWeeklyExhausted ? 0.0 : Quota3p5hFraction;
+
+    [JsonIgnore]
+    public double? EffectiveQuotaArgon5hFraction =>
+        IsArgonWeeklyExhausted ? 0.0 : QuotaArgon5hFraction;
 
     /// <summary>
     /// 判断配额桶是否处于「满额且尚未开始计时」状态：
@@ -622,12 +669,27 @@ public class Profile : INotifyPropertyChanged
         System.Windows.Media.Brush Bg,
         string? Tooltip);
 
-    QuotaBadgeState EvaluateQuotaBadge(bool isSupported, double? fraction, string? resetTimeRaw, bool is5h, bool isArgon = false, DateTime? poolActivatedAt = null)
+    QuotaBadgeState EvaluateQuotaBadge(
+        bool isSupported,
+        double? fraction,
+        string? resetTimeRaw,
+        bool is5h,
+        bool isArgon = false,
+        DateTime? poolActivatedAt = null,
+        bool blockedByWeekly = false,
+        string? weeklyResetRaw = null)
     {
         if (is5h)
         {
             if (!isSupported || (isArgon && !fraction.HasValue))
                 return new QuotaBadgeState(I18nService.T("Ag.No5hLimit"), MutedBadgeFg, System.Windows.Media.Brushes.Transparent, null);
+            if (blockedByWeekly)
+            {
+                string tip = ParseResetUtc(weeklyResetRaw) is { } wkDt && wkDt.ToUniversalTime() > DateTime.UtcNow
+                    ? I18nService.F("Ag.BlockedByWeeklyTipFmt", FormatLocalResetTime(wkDt))
+                    : I18nService.T("Ag.BlockedByWeeklyNoTimeTip");
+                return new QuotaBadgeState(I18nService.T("Ag.BlockedByWeekly"), ExhaustedBadgeFg, ExhaustedBadgeBg, tip);
+            }
             if (!fraction.HasValue)
                 return new QuotaBadgeState(I18nService.T("Ag.NotActivatedShort"), MutedBadgeFg, System.Windows.Media.Brushes.Transparent, null);
             if (!IsCycleStarted(fraction, resetTimeRaw, TimeSpan.FromHours(5), poolActivatedAt, DateTime.UtcNow) &&
@@ -702,21 +764,28 @@ public class Profile : INotifyPropertyChanged
     [JsonIgnore]
     public double Quota5hPercentValue
     {
-        get => (HasGemini5hSupport && Quota5hFraction.HasValue) ? Math.Round(Quota5hFraction.Value * 100.0, 1) : 0.0;
+        get => (HasGemini5hSupport && EffectiveQuota5hFraction.HasValue) ? Math.Round(EffectiveQuota5hFraction.Value * 100.0, 1) : 0.0;
         set { }
     }
 
     [JsonIgnore]
-    public string Quota5hPercentText => (HasGemini5hSupport && Quota5hFraction.HasValue) ? $"{Math.Round(Quota5hFraction.Value * 100.0)}%" : (IsProTier ? "100%" : "—");
+    public string Quota5hPercentText =>
+        IsGeminiWeeklyExhausted
+            ? "0%"
+            : ((HasGemini5hSupport && EffectiveQuota5hFraction.HasValue) ? $"{Math.Round(EffectiveQuota5hFraction.Value * 100.0)}%" : "—");
 
     [JsonIgnore]
-    public string Quota5hCountdown => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt).Text;
+    public System.Windows.Media.Brush Quota5hPercentFg =>
+        ResolveQuotaLevelBrush(EffectiveQuota5hFraction, BarGreenFg);
+
     [JsonIgnore]
-    public System.Windows.Media.Brush Quota5hCountdownFg => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt).Fg;
+    public string Quota5hCountdown => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt, blockedByWeekly: IsGeminiWeeklyExhausted, weeklyResetRaw: QuotaWeeklyResetTime).Text;
     [JsonIgnore]
-    public System.Windows.Media.Brush Quota5hCountdownBg => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt).Bg;
+    public System.Windows.Media.Brush Quota5hCountdownFg => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt, blockedByWeekly: IsGeminiWeeklyExhausted, weeklyResetRaw: QuotaWeeklyResetTime).Fg;
     [JsonIgnore]
-    public string? Quota5hCountdownTooltip => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt).Tooltip;
+    public System.Windows.Media.Brush Quota5hCountdownBg => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt, blockedByWeekly: IsGeminiWeeklyExhausted, weeklyResetRaw: QuotaWeeklyResetTime).Bg;
+    [JsonIgnore]
+    public string? Quota5hCountdownTooltip => EvaluateQuotaBadge(HasGemini5hSupport, Quota5hFraction, Quota5hResetTime, is5h: true, poolActivatedAt: GeminiActivatedAt, blockedByWeekly: IsGeminiWeeklyExhausted, weeklyResetRaw: QuotaWeeklyResetTime).Tooltip;
     [JsonIgnore]
     public System.Windows.Visibility Quota5hCountdownVisibility =>
         string.IsNullOrEmpty(Quota5hCountdown) ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
@@ -724,12 +793,16 @@ public class Profile : INotifyPropertyChanged
     [JsonIgnore]
     public double QuotaWeeklyPercentValue
     {
-        get => QuotaWeeklyFraction.HasValue ? Math.Round(QuotaWeeklyFraction.Value * 100.0, 1) : (IsProTier ? 100.0 : 0.0);
+        get => QuotaWeeklyFraction.HasValue ? Math.Round(QuotaWeeklyFraction.Value * 100.0, 1) : 0.0;
         set { }
     }
 
     [JsonIgnore]
     public string QuotaWeeklyPercentText => QuotaWeeklyFraction.HasValue ? $"{Math.Round(QuotaWeeklyFraction.Value * 100.0)}%" : "—";
+
+    [JsonIgnore]
+    public System.Windows.Media.Brush QuotaWeeklyPercentFg =>
+        ResolveQuotaLevelBrush(QuotaWeeklyFraction, BarIndigoFg);
 
     [JsonIgnore]
     public string QuotaWeeklyCountdown => EvaluateQuotaBadge(true, QuotaWeeklyFraction, QuotaWeeklyResetTime, is5h: false, poolActivatedAt: GeminiActivatedAt).Text;
@@ -749,21 +822,28 @@ public class Profile : INotifyPropertyChanged
     [JsonIgnore]
     public double Quota3p5hPercentValue
     {
-        get => (Has3p5hSupport && Quota3p5hFraction.HasValue) ? Math.Round(Quota3p5hFraction.Value * 100.0, 1) : 0.0;
+        get => (Has3p5hSupport && EffectiveQuota3p5hFraction.HasValue) ? Math.Round(EffectiveQuota3p5hFraction.Value * 100.0, 1) : 0.0;
         set { }
     }
 
     [JsonIgnore]
-    public string Quota3p5hPercentText => (Has3p5hSupport && Quota3p5hFraction.HasValue) ? $"{Math.Round(Quota3p5hFraction.Value * 100.0)}%" : (IsProTier ? "100%" : "—");
+    public string Quota3p5hPercentText =>
+        Is3pWeeklyExhausted
+            ? "0%"
+            : ((Has3p5hSupport && EffectiveQuota3p5hFraction.HasValue) ? $"{Math.Round(EffectiveQuota3p5hFraction.Value * 100.0)}%" : "—");
 
     [JsonIgnore]
-    public string Quota3p5hCountdown => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt).Text;
+    public System.Windows.Media.Brush Quota3p5hPercentFg =>
+        ResolveQuotaLevelBrush(EffectiveQuota3p5hFraction, BarEmeraldFg);
+
     [JsonIgnore]
-    public System.Windows.Media.Brush Quota3p5hCountdownFg => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt).Fg;
+    public string Quota3p5hCountdown => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt, blockedByWeekly: Is3pWeeklyExhausted, weeklyResetRaw: Quota3pWeeklyResetTime).Text;
     [JsonIgnore]
-    public System.Windows.Media.Brush Quota3p5hCountdownBg => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt).Bg;
+    public System.Windows.Media.Brush Quota3p5hCountdownFg => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt, blockedByWeekly: Is3pWeeklyExhausted, weeklyResetRaw: Quota3pWeeklyResetTime).Fg;
     [JsonIgnore]
-    public string? Quota3p5hCountdownTooltip => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt).Tooltip;
+    public System.Windows.Media.Brush Quota3p5hCountdownBg => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt, blockedByWeekly: Is3pWeeklyExhausted, weeklyResetRaw: Quota3pWeeklyResetTime).Bg;
+    [JsonIgnore]
+    public string? Quota3p5hCountdownTooltip => EvaluateQuotaBadge(Has3p5hSupport, Quota3p5hFraction, Quota3p5hResetTime, is5h: true, poolActivatedAt: ThirdPartyActivatedAt, blockedByWeekly: Is3pWeeklyExhausted, weeklyResetRaw: Quota3pWeeklyResetTime).Tooltip;
     [JsonIgnore]
     public System.Windows.Visibility Quota3p5hCountdownVisibility =>
         string.IsNullOrEmpty(Quota3p5hCountdown) ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
@@ -771,12 +851,16 @@ public class Profile : INotifyPropertyChanged
     [JsonIgnore]
     public double Quota3pWeeklyPercentValue
     {
-        get => Quota3pWeeklyFraction.HasValue ? Math.Round(Quota3pWeeklyFraction.Value * 100.0, 1) : (IsProTier ? 100.0 : 0.0);
+        get => Quota3pWeeklyFraction.HasValue ? Math.Round(Quota3pWeeklyFraction.Value * 100.0, 1) : 0.0;
         set { }
     }
 
     [JsonIgnore]
     public string Quota3pWeeklyPercentText => Quota3pWeeklyFraction.HasValue ? $"{Math.Round(Quota3pWeeklyFraction.Value * 100.0)}%" : "—";
+
+    [JsonIgnore]
+    public System.Windows.Media.Brush Quota3pWeeklyPercentFg =>
+        ResolveQuotaLevelBrush(Quota3pWeeklyFraction, BarVioletFg);
 
     [JsonIgnore]
     public string Quota3pWeeklyCountdown => EvaluateQuotaBadge(true, Quota3pWeeklyFraction, Quota3pWeeklyResetTime, is5h: false, poolActivatedAt: ThirdPartyActivatedAt).Text;
@@ -815,9 +899,9 @@ public class Profile : INotifyPropertyChanged
     }
 
     [JsonIgnore]
-    public string Quota5hUsdText => BuildCardUsdBadgeText(HasGemini5hSupport, AgQuotaAnalyticsService.BucketGemini5h, Quota5hFraction);
+    public string Quota5hUsdText => BuildCardUsdBadgeText(HasGemini5hSupport, AgQuotaAnalyticsService.BucketGemini5h, EffectiveQuota5hFraction);
     [JsonIgnore]
-    public string? Quota5hUsdTooltip => BuildCardUsdTooltip(HasGemini5hSupport, AgQuotaAnalyticsService.BucketGemini5h, Quota5hFraction);
+    public string? Quota5hUsdTooltip => BuildCardUsdTooltip(HasGemini5hSupport, AgQuotaAnalyticsService.BucketGemini5h, EffectiveQuota5hFraction);
     [JsonIgnore]
     public System.Windows.Visibility Quota5hUsdVisibility =>
         string.IsNullOrEmpty(Quota5hUsdText) ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
@@ -831,9 +915,9 @@ public class Profile : INotifyPropertyChanged
         string.IsNullOrEmpty(QuotaWeeklyUsdText) ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
 
     [JsonIgnore]
-    public string Quota3p5hUsdText => BuildCardUsdBadgeText(Has3p5hSupport, AgQuotaAnalyticsService.Bucket3p5h, Quota3p5hFraction);
+    public string Quota3p5hUsdText => BuildCardUsdBadgeText(Has3p5hSupport, AgQuotaAnalyticsService.Bucket3p5h, EffectiveQuota3p5hFraction);
     [JsonIgnore]
-    public string? Quota3p5hUsdTooltip => BuildCardUsdTooltip(Has3p5hSupport, AgQuotaAnalyticsService.Bucket3p5h, Quota3p5hFraction);
+    public string? Quota3p5hUsdTooltip => BuildCardUsdTooltip(Has3p5hSupport, AgQuotaAnalyticsService.Bucket3p5h, EffectiveQuota3p5hFraction);
     [JsonIgnore]
     public System.Windows.Visibility Quota3p5hUsdVisibility =>
         string.IsNullOrEmpty(Quota3p5hUsdText) ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;

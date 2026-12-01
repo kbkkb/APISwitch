@@ -2,6 +2,32 @@
 
 # APISwitch Release Notes
 
+## APISwitch v0.3.8 Release Notes
+
+### [Fixes · Anti-Glitch Quota Reconciliation & Multi-Pod Rollout Guard]
+• **Proto3 `0.0` Omission Fix & Honest `null` Rendering**: Fixed a bug where omitted `remainingFraction` fields on exhausted (`0%`) Proto3 payloads defaulted to `1.0` (`100%`). Removed `Profile.cs` fallback formatting that rendered `null` `5H` quotas on Pro accounts as `"100%"`, and prevented writing `null` fractions into `quota_snapshots`.
+• **Cross-Endpoint Validation (`Summary` vs `fetchAvailableModels`)**: Added `ApplyAntiGlitchAndRolloutGuard` and standby-pool reconciliation—whenever an unscheduled summary response flashes `100%` (or drops the `5H` bucket) while `fetchAvailableModels` in the same refresh reports active remaining quota `< 90%`, the glitch is rejected and unexpired Pro `5H` values are preserved.
+• **Official Reset Rollout Bounce Suppression**: After a pool legitimately enters a new reset epoch (e.g., an official early mass reset), stale-pod responses within a strict immutable 30-minute rollout window whose `resetTime` jumps backward by `> 30m` are ignored rather than bouncing the UI back to pre-reset percentages, while normal post-reset token burn and independent `5H` resets remain unrestricted.
+
+### [Fixes · Per-Account Attribution Isolation & Self-Healing (`acctAttrVer=4`)]
+• **Authoritative Credential Manager Source & CLI Swap Guard**: `ReadCurrentAntigravityEmailFast` now reads Windows Credential Manager (`gemini:antigravity`) first (`<0.1ms`), drops the cross-tool Gemini CLI fallback, and ignores non-IDE CLI turns missing an Antigravity `brain` directory. `AgCliService` activates an `ag_cli_swap_guard.json` lock during background account activations to prevent cross-account token misattribution.
+• **Pre-Switch Flush & Quota Contradiction Healing**: Flushes pending usage events immediately via `ScanAntigravityQuick()` before switching accounts, reconciles historical misattributions where quota drops occurred exclusively on another account, and upgrades `ProfileStore` writes with an in-process mutex and atomic `.tmp` replacement.
+
+### [Fixes & Improvements · Weekly-Exhausted `5H` Lockout & 100% Pure Per-Account Calibration]
+• **Weekly Exhaustion Hard-Lock on `5H` Pools**: When the `Gemini` or `Claude & GPT` 7-day weekly base quota reaches `0%`, the constrained `5H` pool automatically locks to `0%`, `Weekly Exhausted`, and `≈ $0.00` across MainWindow cards, the Floating Widget, tray menu, and Quota Insights, suppressing false `5H` reset events while weekly quota remains exhausted.
+• **100% Pure Per-Account Real Calibration**: Removed synthetic tier priors and cross-account cap pooling; each `(account, bucket)` cap is derived strictly from that account's own verified local spend divided by verified quota drops, filtering out off-PC zero-log quota drop steps and labeling untouched pools honestly as `Pending Data`.
+
+### [New · Portable Cross-Device Antigravity Account Export & Import]
+• **Batch Export & Per-Card Context Export**: Added an **Export JSON** toolbar button and per-card right-click **Export this account as JSON…** action generating portable JSON bundles that restore full `APISwitch` metadata cleanly on another device while remaining compatible with `Antigravity Tools` import formats.
+• **Flexible Multi-Format Account Import**: Upgraded the toolbar import action to support selecting any `.json` backup (`APISwitch` bundles, `Antigravity Tools` arrays / `accounts.json` / `<id>.json`, or single profile JSONs) in addition to one-click local `Antigravity Tools` import.
+
+### [Reliability · Floating Widget Persistence, Fast Live Sync & Win32 Anti-Vanish Guard]
+• **Persistent Enable State Across Restarts**: Isolated host shutdown/closing from explicit user hiding so closing or restarting `APISwitch` never overwrites `FloatingWidgetEnabled`.
+• **Real-Time `.pb` & Hook Activity Sync**: Added `conversations/*.pb` and `ag_hook_turns.jsonl` watchers (`1.5s` debounce), 18s-throttled active-account quota polling when new token usage is detected, automatic due-reset refreshes, and non-blocking per-account incremental pushes.
+• **Win32 Anti-Minimize, Z-Order & Multi-Monitor Self-Healing**: Applied `WS_EX_TOOLWINDOW`, blocked accidental `Win+M` / `SC_MINIMIZE` hiding, handled `WM_DISPLAYCHANGE` / `WM_DPICHANGED` bounds clamping, and added a 5s focus-free (`SWP_NOACTIVATE`) watchdog that restores `HWND_TOPMOST` after `Win+D`, fullscreen switches, or off-screen wakes.
+
+---
+
 ## APISwitch v0.3.7 Release Notes
 
 ### [New · Equivalent USD Cost Engine & Pricing Center]

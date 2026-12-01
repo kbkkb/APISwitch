@@ -383,10 +383,16 @@
                                 <TextBlock Text="{DynamicResource Ag.BatchActivateBtn}" Margin="7,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
-                        <Button Style="{StaticResource GhostButton}" Padding="11,6" Margin="8,0,0,0" Click="OnImportFromAgTools" ToolTip="{DynamicResource Ag.ImportToolsTip}">
+                        <Button x:Name="ImportAgBtn" Style="{StaticResource GhostButton}" Padding="11,6" Margin="8,0,0,0" Click="OnImportFromAgTools" ToolTip="{DynamicResource Ag.ImportToolsTip}">
                             <StackPanel Orientation="Horizontal">
                                 <Path Data="{StaticResource IconImport}" Fill="{StaticResource TextDimBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center"/>
                                 <TextBlock Text="{DynamicResource Ag.ImportToolsBtn}" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="ExportAgBtn" Style="{StaticResource GhostButton}" Padding="11,6" Margin="8,0,0,0" Click="OnExportAgAccounts" ToolTip="{DynamicResource Ag.ExportJsonTip}">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource IconUpload}" Fill="{StaticResource TextDimBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center"/>
+                                <TextBlock Text="{DynamicResource Ag.ExportJsonBtn}" Margin="7,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
                         <Button Style="{StaticResource GhostButton}" Padding="11,6" Margin="8,0,0,0" Click="OnRefresh" ToolTip="{DynamicResource Ag.RefreshTip}">
@@ -422,6 +428,11 @@
                                 <DataTemplate>
                                     <Border x:Name="Card" Background="{StaticResource CardBrush}" BorderBrush="{StaticResource CardBorderBrush}"
                                             BorderThickness="1" CornerRadius="12" Padding="16,13" Margin="0,4" HorizontalAlignment="Stretch">
+                                        <Border.ContextMenu>
+                                            <ContextMenu>
+                                                <MenuItem Header="{DynamicResource Ag.ExportSingleMenu}" Click="OnExportSingleAgAccount"/>
+                                            </ContextMenu>
+                                        </Border.ContextMenu>
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
@@ -569,11 +580,11 @@
                                                                             VerticalAlignment="Center" Visibility="{Binding Quota5hUsdVisibility}" ToolTip="{Binding Quota5hUsdTooltip}">
                                                                         <TextBlock Text="{Binding Quota5hUsdText}" FontSize="10" FontWeight="Medium" Foreground="#475569"/>
                                                                     </Border>
-                                                                    <TextBlock Text="{Binding Quota5hPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource GreenBrush}" VerticalAlignment="Center"/>
+                                                                    <TextBlock Text="{Binding Quota5hPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="{Binding Quota5hPercentFg}" VerticalAlignment="Center"/>
                                                                 </StackPanel>
                                                             </Grid>
                                                             <ProgressBar Style="{StaticResource MiniQuotaProgress}" Value="{Binding Quota5hPercentValue, Mode=OneWay}" Margin="0,0,0,8"
-                                                                        Foreground="{StaticResource GreenBrush}"/>
+                                                                        Foreground="{Binding Quota5hPercentFg}"/>
 
                                                             <!-- Gemini Weekly -->
                                                             <Grid Margin="0,0,0,3">
@@ -590,11 +601,11 @@
                                                                             VerticalAlignment="Center" Visibility="{Binding QuotaWeeklyUsdVisibility}" ToolTip="{Binding QuotaWeeklyUsdTooltip}">
                                                                         <TextBlock Text="{Binding QuotaWeeklyUsdText}" FontSize="10" FontWeight="Medium" Foreground="#475569"/>
                                                                     </Border>
-                                                                    <TextBlock Text="{Binding QuotaWeeklyPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                                                    <TextBlock Text="{Binding QuotaWeeklyPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="{Binding QuotaWeeklyPercentFg}" VerticalAlignment="Center"/>
                                                                 </StackPanel>
                                                             </Grid>
                                                             <ProgressBar Style="{StaticResource MiniQuotaProgress}" Value="{Binding QuotaWeeklyPercentValue, Mode=OneWay}"
-                                                                        Foreground="{StaticResource AccentBrush}"/>
+                                                                        Foreground="{Binding QuotaWeeklyPercentFg}"/>
                                                         </StackPanel>
 
                                                         <Rectangle Grid.Column="1" Width="1" Fill="#E8EEF6" HorizontalAlignment="Center"/>
@@ -663,11 +674,11 @@
                                                                             VerticalAlignment="Center" Visibility="{Binding Quota3p5hUsdVisibility}" ToolTip="{Binding Quota3p5hUsdTooltip}">
                                                                         <TextBlock Text="{Binding Quota3p5hUsdText}" FontSize="10" FontWeight="Medium" Foreground="#475569"/>
                                                                     </Border>
-                                                                    <TextBlock Text="{Binding Quota3p5hPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="#10B981" VerticalAlignment="Center"/>
+                                                                    <TextBlock Text="{Binding Quota3p5hPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="{Binding Quota3p5hPercentFg}" VerticalAlignment="Center"/>
                                                                 </StackPanel>
                                                             </Grid>
                                                             <ProgressBar Style="{StaticResource MiniQuotaProgress}" Value="{Binding Quota3p5hPercentValue, Mode=OneWay}" Margin="0,0,0,8"
-                                                                        Foreground="#10B981"/>
+                                                                        Foreground="{Binding Quota3p5hPercentFg}"/>
 
                                                             <!-- Claude Weekly -->
                                                             <Grid Margin="0,0,0,3">
@@ -684,11 +695,11 @@
                                                                             VerticalAlignment="Center" Visibility="{Binding Quota3pWeeklyUsdVisibility}" ToolTip="{Binding Quota3pWeeklyUsdTooltip}">
                                                                         <TextBlock Text="{Binding Quota3pWeeklyUsdText}" FontSize="10" FontWeight="Medium" Foreground="#475569"/>
                                                                     </Border>
-                                                                    <TextBlock Text="{Binding Quota3pWeeklyPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="#8B5CF6" VerticalAlignment="Center"/>
+                                                                    <TextBlock Text="{Binding Quota3pWeeklyPercentText}" FontSize="11.5" FontWeight="Bold" Foreground="{Binding Quota3pWeeklyPercentFg}" VerticalAlignment="Center"/>
                                                                 </StackPanel>
                                                             </Grid>
                                                             <ProgressBar Style="{StaticResource MiniQuotaProgress}" Value="{Binding Quota3pWeeklyPercentValue, Mode=OneWay}"
-                                                                        Foreground="#8B5CF6"/>
+                                                                        Foreground="{Binding Quota3pWeeklyPercentFg}"/>
                                                         </StackPanel>
                                                     </Grid>
                                                 </Border>

@@ -1,6 +1,6 @@
 ; Inno Setup Script for APISwitch
 #define MyAppName "APISwitch"
-#define MyAppVersion "0.3.7"
+#define MyAppVersion "0.3.8"
 #define MyAppPublisher "kbkkb"
 #define MyAppURL "https://github.com/kbkkb/APISwitch"
 #define MyAppExeName "APISwitch.exe"
@@ -42,7 +42,7 @@ Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
-Source: "..\bin\*"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\bin\*"; DestDir: "{app}"; Excludes: "*.old_*"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

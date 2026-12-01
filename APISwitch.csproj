@@ -14,9 +14,9 @@
     <AssemblyName>APISwitch</AssemblyName>
     <RootNamespace>APISwitch</RootNamespace>
     <StartupObject>APISwitch.Program</StartupObject>
-    <Version>0.3.7</Version>
-    <FileVersion>0.3.7.0</FileVersion>
-    <AssemblyVersion>0.3.7.0</AssemblyVersion>
+    <Version>0.3.8</Version>
+    <FileVersion>0.3.8.0</FileVersion>
+    <AssemblyVersion>0.3.8.0</AssemblyVersion>
     <Product>APISwitch</Product>
     <Description>第三方 API 和谷歌官方订阅切换与管理</Description>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>

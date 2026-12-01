@@ -167,8 +167,8 @@ public sealed class AntigravityUsageSource : UsageSourceBase
             added += tlEnriched;
         }
 
-        // 多账号归属原地补齐（前向因果 Stop Hook + 在线活跃会话切号屏障 + 历史 quota_snapshots 回溯 + 近期回合纠偏自愈）
-        const long acctAttrVer = 3;
+        // 多账号归属原地补齐（权威凭据会话屏障 + 前向因果 Stop Hook + 配额零变/唯一扣减矛盾纠偏 + 近期回合持续自愈）
+        const long acctAttrVer = 4;
         const string acctWmKey = "ag_acct_attr_ver";
         const string hookSigWmKey = "ag_hook_log_sig";
         const string acctSrcWmKey = "ag_acct_src_sig";
@@ -182,8 +182,8 @@ public sealed class AntigravityUsageSource : UsageSourceBase
             verUpgrade)
         {
             long reconcileFromTs = verUpgrade
-                ? (nowTs - 72L * 3600L)
-                : (hookChanged ? (nowTs - 4L * 3600L) : 0L);
+                ? (nowTs - 14L * 86400L)
+                : (nowTs - 6L * 3600L);
             long acctMinTs = verUpgrade ? 0L : (QuickRecentOnly ? recentDbMinTs : (nowTs - 14L * 86400L));
             int acctEnriched = UsageStorage.EnrichAntigravityAccounts(
                 ledger.ParentMap, hookEntries, reconcileFromTs, liveEmail, minTs: acctMinTs);

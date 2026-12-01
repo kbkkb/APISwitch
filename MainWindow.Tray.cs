@@ -45,10 +45,10 @@ public partial class MainWindow
         foreach (var p in _profiles)
         {
             var email = !string.IsNullOrEmpty(p.Email) ? p.Email : p.Name;
-            string gem = (p.Quota5hFraction.HasValue && p.Quota5hFraction.Value < 0.9999)
+            string gem = (p.EffectiveQuota5hFraction.HasValue && p.EffectiveQuota5hFraction.Value < 0.9999)
                 ? p.Quota5hPercentText
                 : p.QuotaWeeklyPercentText;
-            string c3p = (p.Quota3p5hFraction.HasValue && p.Quota3p5hFraction.Value < 0.9999)
+            string c3p = (p.EffectiveQuota3p5hFraction.HasValue && p.EffectiveQuota3p5hFraction.Value < 0.9999)
                 ? p.Quota3p5hPercentText
                 : p.Quota3pWeeklyPercentText;
             string shortTier = p.IsUltra ? "Ultra" : (p.IsPaidPro ? "Pro" : (p.IsPromoPro ? "Exp" : (p.IsPlus ? "Plus" : "Free")));
@@ -179,6 +179,8 @@ public partial class MainWindow
     }
     void RestoreFromTray() => RestoreAndActivate();
 
+    internal void MarkExitingForTest() => _isExiting = true;
+
     void ExitApp()
     {
         _isExiting = true;
@@ -194,7 +196,15 @@ public partial class MainWindow
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        if (!_isExiting)
+        if (App.IsHeadlessDiagnosticMode)
+        {
+            _isClosingWindow = true;
+            DisposeFloatingWidget();
+            base.OnClosing(e);
+            return;
+        }
+
+        if (!_isExiting && !App.IsSessionShuttingDown)
         {
             if (AppSettingsService.Current.MinimizeToTrayOnClose)
             {
@@ -208,7 +218,16 @@ public partial class MainWindow
                 return;
             }
         }
+        _isClosingWindow = true;
+        DisposeFloatingWidget();
         base.OnClosing(e);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _isClosingWindow = true;
+        DisposeFloatingWidget();
+        base.OnClosed(e);
     }
 
     void OnMinWindow(object sender, RoutedEventArgs e) => MinimizeToTaskbar();

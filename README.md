@@ -31,8 +31,9 @@ APISwitch provides deep native configuration management and local protocol trans
 ## Key Features
 
 ### 1. Unified Multi-Tool Management & Zero-Intrusion Switching
-- **Antigravity Desktop Floating Widget & Account Switcher (Added in v0.3.5 / Enhanced in v0.3.6)**: Always-on-top compact capsule pinned cleanly at the bottom-right corner (stays visible even when APISwitch is minimized to tray), displaying live **5H + Weekly quotas** (`Gemini` & `Claude / GPT`), **today's Antigravity token usage**, and **latest output speed (`tok/s`)**. Click to expand upward into a detailed card with dual progress bars, recent model & TTFT stats, collapsible available models, 1-click account switching, and zero-drift edge-anchor position memory across restarts.
-- **Antigravity 2.x Sync, Pool-Aware Fast Activation & Smart Picker**: Supports bidirectional `gemini:antigravity` Hub session sync, pre-switch token verification, and `auth/aicode` scope handling; accurately detects "Not started" timers, `PRO` / `Google AI Plus` / `EXP` tiers, and picker-visible thinking-merged models; batch quota activation automatically skips already-active pools (including Free weekly cycles) using `agy.exe` `-low` models and minimal `"只回复1"` prompts, while active-first polling and dynamic IDE version headers reduce ban risk.
+- **Antigravity Desktop Floating Widget & Account Switcher (Enhanced in v0.3.8)**: Always-on-top compact capsule pinned cleanly at the bottom-right corner with persistent enable-state across restarts, `.pb` / hook-triggered sub-2s live quota sync, and a 5-second Win32 self-healing guard against `Win+D` / `Win+M` hiding, `Topmost` Z-order loss, and multi-monitor/DPI drift. Displays live **5H + Weekly quotas** (`Gemini` & `Claude / GPT`), **today's Antigravity token usage**, **output speed (`tok/s`)**, and expands into dual quota bars, recent model & TTFT stats, available models, and 1-click account switching.
+- **Antigravity 2.x Sync, Quota Insights & Cross-Device JSON Portability**: Supports bidirectional `gemini:antigravity` Hub session sync, CLI credential-swap guard locks, weekly-exhausted `5H` hard lockouts, cross-endpoint anti-glitch quota validation with rollout rollback hysteresis, pure per-account measured USD quota calibration & monthly billing-cycle waste insights, plus one-click **Export JSON / multi-format Import** compatible with both `APISwitch` and `Antigravity Tools`.
+- **Pool-Aware Fast Activation & Smart Picker**: Accurately detects "Not started" timers, `PRO` / `Google AI Plus` / `EXP` tiers, and picker-visible thinking-merged models; batch quota activation automatically skips already-active pools (including Free weekly cycles) using `agy.exe` `-low` models and minimal `"只回复1"` prompts, while active-first polling and dynamic IDE version headers reduce ban risk.
 - **Unified Modern 6-Tab Card UI & Tray Menu**: Consistent card layout across Antigravity, Codex, Claude Code CLI, Claude Desktop, OpenCode, and Pi, paired with a custom-painted system tray menu featuring inline `G` / `C` quota capsules.
 - **Cross-Client Provider Sharing**: One-click copy of provider configurations across Claude CLI, Claude Desktop, Codex, OpenCode, and Pi with intelligent field mapping (`Auth Token` ↔ `Bearer Token` / `API Key`). Enter once, use everywhere.
 - **Model Pool Management**: Dedicated model pool mechanism for OpenCode and Pi, clearly distinguishing "In Config" from "Not in Config" states, supporting on-demand activation and batch maintenance.
@@ -55,8 +56,10 @@ APISwitch provides deep native configuration management and local protocol trans
 - Switch between Simplified Chinese and English instantly (Settings → General & System → Interface Language), covering the main window, settings dialog, system tray, provider editors and more.
 - Changes apply immediately with no restart; tray menu and toast messages update in sync.
 
-### 4. Usage Monitoring & Analytics (Enhanced in v0.3.5)
-- **Token Usage Dashboard & Export**: Unified modern control bar combining 4 focused views (`Providers`, `Clients`, `Models`, `Recent Calls`), instant search, **All + 10-Client Icon Filter Strip**, and one-click **JSON / CSV export**.
+### 4. Usage Monitoring, Pricing Center & Analytics (Overhauled in v0.3.7 / Hardened in v0.3.8)
+- **4-Dimension Equivalent USD Costing & Pricing Center**: Computes real-time equivalent USD spend across all 10 clients using **Input, Output, Cache Read, and Cache Write** rates, combining `models.dev` / `OpenRouter` cloud catalogs with Antigravity's measured ledger, per-provider multipliers, custom model overrides, and flicker-free **rich model hover cards**.
+- **Per-Account Antigravity Attribution & Lightweight Stop Hook**: Dedicated **Antigravity** analytics tab tracking per-account tokens, requests, cache hit rate, and USD spend, powered by the `<30ms` headless `--ag-hook` (`APISwitch Usage Tracker`), `app_storage.json` watcher, and quota-contradiction attribution self-healing.
+- **Token Usage Dashboard & Export**: Modern SaaS control bar combining 5 focused views (`Providers`, `Antigravity`, `Clients`, `Models`, `Recent Calls`), instant search, **All + 10-Client Icon Filter Strip**, one-click **JSON / CSV export**, and SQLite `WAL` concurrency for zero-freeze tab switching.
 - **Long Range Quick Options & Contribution Heatmap Grid**:
   - Quick range selector includes `Last 1 Day`, `Last 1 Week`, `Last 30 Days`, **`6 Months` (180 days)**, and **`1 Year` (365 days)**;
   - For extended time spans, automatically switches to a GitHub / Claude-style **Contribution Heatmap Grid**: 7 rows (Monday to Sunday) across weeks, rendered with 5-tier logarithmic indigo shading to prevent single high-volume spikes from wiping out regular activity;
@@ -110,7 +113,7 @@ APISwitch is built with .NET 10 and WPF.
 # Build Release executable
 dotnet build -c Release
 
-# Output binary: bin\Release\net10.0-windows\APISwitch.exe
+# Output binary: bin\APISwitch.exe
 ```
 
 ### One-Click Packaging
@@ -151,6 +154,8 @@ dotnet build -c Release
 - [x] **Quota Timer UX, Dual-Column Adaptation & Bilingual Updater (v0.3.4)**: Added untouched 100% bucket "Not started" detection, 5-state countdown pills with local reset tooltips, per-card refresh spin feedback, toggleable dual-column quota panel adaptation, and bilingual GitHub Release notes parsing.
 - [x] **Floating Widget, Merged Model Picker & Unified Card UI (v0.3.5)**: Added always-on-top Antigravity Floating Widget (live 5H/Weekly quota, daily single-client usage, `tok/s` speed, quick account switcher & zero-drift bottom-right anchor), picker-filtered thinking-merged model drawer, unified modern 6-client card & Usage Monitor layouts with JSON/CSV export, redesigned tray menu, and modular partial-class refactoring.
 - [x] **Hub Sync Fix, Pool-Aware Activation & Anti-Ban Hardening (v0.3.6)**: Fixed Antigravity 2.x post-switch `503` login errors (`gemini:antigravity` bidirectional sync, `auth/aicode` scope & `language_server` cleanup), added per-pool & Free weekly-cycle skip logic with `-low` models and `"只回复1"` minimal activation, added active-first staggered polling & dynamic IDE version headers, and persisted zero-drift floating widget edge anchors across restarts.
+- [x] **USD Cost Engine, Quota Insights & Per-Account Attribution (v0.3.7)**: Added 4-dimension Pricing Center (`models.dev`, `OpenRouter`, ledger fusion & custom multipliers), Quota Deep Insights & card USD indicators, dedicated Antigravity per-account analytics with headless `--ag-hook`, modern SaaS UI overhaul with rich model hover cards, SQLite WAL fluency, and non-modal floating widget fix.
+- [x] **Anti-Glitch Quota Guard, Pure Per-Account Calibration, Portability & Widget Self-Healing (v0.3.8)**: Fixed Proto3 `0.0` omissions and `null -> "100%"` masquerades with cross-endpoint validation and 30-minute rollout rollback hysteresis; added `acctAttrVer=4` attribution healing & CLI swap guard; added weekly-exhausted `5H` hard lockouts; switched card/insights USD calibration strictly to pure per-account measured spend; added cross-device JSON account export/import; and hardened floating widget persistence, sub-2s `.pb` live sync, and 5s Win32 anti-vanish self-healing.
 - [ ] **Automated Routing & Health Check**: Support automated load balancing, model routing rules, and upstream health-checked failover.
 
 ---

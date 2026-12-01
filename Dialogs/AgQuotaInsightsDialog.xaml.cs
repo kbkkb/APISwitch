@@ -341,7 +341,9 @@ public partial class AgQuotaInsightsDialog : Window
             FormatTokens(report.ActualTokens),
             report.ActualRequests.ToString("N0", CultureInfo.CurrentCulture));
 
-        KpiSupplyValueText.Text = "≈ " + UsagePricingService.FormatUsd(report.EstimatedMonthlySupplyUsd);
+        KpiSupplyValueText.Text = report.EstimatedMonthlySupplyUsd > 0.01
+            ? "≈ " + UsagePricingService.FormatUsd(report.EstimatedMonthlySupplyUsd)
+            : "—";
         KpiSupplySubText.Text = I18nService.F(
             "AgInsight.KpiSupplySubFmt",
             report.UtilizationRatePct.ToString("F1", CultureInfo.InvariantCulture),
@@ -436,9 +438,12 @@ public partial class AgQuotaInsightsDialog : Window
             }
             else
             {
-                impactText = bonusOrWaste >= 0.01
-                    ? I18nService.F("AgInsight.ImpactWasteFmt", UsagePricingService.FormatUsd(bonusOrWaste))
-                    : I18nService.T("AgInsight.ImpactZeroWaste");
+                if (bonusOrWaste >= 0.01)
+                    impactText = I18nService.F("AgInsight.ImpactWasteFmt", UsagePricingService.FormatUsd(bonusOrWaste));
+                else if (r.PreResetRemainingFraction <= 0.02)
+                    impactText = I18nService.T("AgInsight.ImpactZeroWaste");
+                else
+                    impactText = I18nService.T("AgInsight.BadgeTierRef");
                 impactBrush = bonusOrWaste >= 0.50 ? MakeBrush(0xB4, 0x53, 0x09) : MakeBrush(0x64, 0x74, 0x8B);
             }
 
@@ -580,7 +585,7 @@ public partial class AgQuotaInsightsDialog : Window
         }
 
         resetTb.Text = pool.ResetStatusText;
-        if (pool.EstimatedCapUsd > 0)
+        if (pool.IsMeasuredFromHistory && pool.EstimatedCapUsd > 0)
         {
             headlineUsdTb.Text = $"≈ {UsagePricingService.FormatUsd(pool.EstimatedRemainingUsd)}";
             capSlashTb.Text = $"/ {UsagePricingService.FormatUsd(pool.EstimatedCapUsd)}";
@@ -588,7 +593,7 @@ public partial class AgQuotaInsightsDialog : Window
         else
         {
             headlineUsdTb.Text = "";
-            capSlashTb.Text = "";
+            capSlashTb.Text = I18nService.T("AgInsight.BadgeTierRef");
         }
 
         pctTb.Text = $"{pct:F0}%";

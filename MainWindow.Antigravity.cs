@@ -236,6 +236,28 @@ public partial class MainWindow
 
     async void OnImportFromAgTools(object sender, RoutedEventArgs e)
     {
+        if (AgToolsService.IsInstalled() && sender is FrameworkElement anchor)
+        {
+            var menu = new System.Windows.Controls.ContextMenu
+            {
+                PlacementTarget = anchor,
+                Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom
+            };
+            var miFile = new System.Windows.Controls.MenuItem { Header = I18nService.T("Ag.ImportFromFileMenu") };
+            miFile.Click += async (_, _) => await ImportAgFromJsonDialogAsync();
+            var miTools = new System.Windows.Controls.MenuItem { Header = I18nService.T("Ag.ImportFromToolsMenu") };
+            miTools.Click += async (_, _) => await ImportAgFromLocalToolsAsync();
+            menu.Items.Add(miFile);
+            menu.Items.Add(miTools);
+            menu.IsOpen = true;
+            return;
+        }
+
+        await ImportAgFromJsonDialogAsync();
+    }
+
+    async Task ImportAgFromLocalToolsAsync()
+    {
         SetBusy(I18nService.T("Msg.AgImporting"));
         try
         {
@@ -251,6 +273,98 @@ public partial class MainWindow
         {
             ClearBusy();
             ShowToast(I18nService.F("Msg.AgImportFailFmt", ex.Message), isError: true);
+        }
+    }
+
+    async Task ImportAgFromJsonDialogAsync()
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = I18nService.T("Ag.ImportToolsBtn"),
+            Filter = "JSON (*.json)|*.json",
+            DefaultExt = ".json",
+            Multiselect = true
+        };
+        if (dlg.ShowDialog(this) != true || dlg.FileNames.Length == 0)
+            return;
+
+        SetBusy(I18nService.T("Msg.AgImporting"));
+        try
+        {
+            int totalImported = 0;
+            foreach (var file in dlg.FileNames)
+            {
+                var batch = await AgToolsService.ImportAccountsFromJsonFileAsync(file);
+                totalImported += batch.Count;
+            }
+            ClearBusy();
+            await RefreshAntigravityAsync();
+            if (totalImported > 0)
+                ShowToast(I18nService.F("Msg.AgImportedFmt", totalImported));
+            else
+                ShowToast(I18nService.T("Msg.AgImportFileNone"), isError: true);
+        }
+        catch (Exception ex)
+        {
+            ClearBusy();
+            ShowToast(I18nService.F("Msg.AgImportFailFmt", ex.Message), isError: true);
+        }
+    }
+
+    async void OnExportAgAccounts(object sender, RoutedEventArgs e)
+    {
+        var targets = _profiles.ToList();
+        if (targets.Count == 0)
+            targets = ProfileStore.Load();
+        if (targets.Count == 0)
+        {
+            ShowToast(I18nService.T("Msg.AgExportEmpty"), isError: true);
+            return;
+        }
+
+        await ExportAgProfilesWithDialogAsync(targets, $"antigravity-accounts-{DateTime.Now:yyyyMMdd}.json");
+    }
+
+    async void OnExportSingleAgAccount(object sender, RoutedEventArgs e)
+    {
+        Profile? target = (sender as FrameworkElement)?.DataContext as Profile;
+        if (target == null && sender is System.Windows.Controls.MenuItem mi &&
+            mi.Parent is System.Windows.Controls.ContextMenu cm &&
+            cm.PlacementTarget is FrameworkElement fe)
+        {
+            target = fe.DataContext as Profile;
+        }
+        if (target == null) return;
+
+        string shortName = !string.IsNullOrWhiteSpace(target.Email) && target.Email.Contains('@')
+            ? target.Email.Split('@')[0]
+            : (string.IsNullOrWhiteSpace(target.Name) ? "account" : target.Name);
+        foreach (var ch in Path.GetInvalidFileNameChars())
+            shortName = shortName.Replace(ch, '_');
+
+        await ExportAgProfilesWithDialogAsync(new[] { target }, $"antigravity-{shortName}-{DateTime.Now:yyyyMMdd}.json");
+    }
+
+    async Task ExportAgProfilesWithDialogAsync(IReadOnlyList<Profile> targets, string suggestedFileName)
+    {
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = I18nService.T("Ag.ExportJsonBtn"),
+            FileName = suggestedFileName,
+            DefaultExt = ".json",
+            Filter = "JSON (*.json)|*.json"
+        };
+        if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FileName))
+            return;
+
+        try
+        {
+            int count = await AgToolsService.ExportAccountsToFileAsync(targets, dlg.FileName);
+            ShowToast(I18nService.F("Msg.AgExportedFmt", count, Path.GetFileName(dlg.FileName)));
+        }
+        catch (Exception ex)
+        {
+            ShowToast(I18nService.F("Msg.AgExportFailFmt", ex.Message), isError: true);
         }
     }
 
@@ -534,6 +648,13 @@ public partial class MainWindow
         SetBusy(I18nService.F("Msg.AgSwitchingFmt", target.Email));
         try
         {
+            // 切号前先把当前旧账号尚未落库的最后几步对话增量立即冲刷归档，防止 4~12s 防抖延迟后错记给新账号
+            await Task.Run(() =>
+            {
+                try { UsageScanner.ScanAntigravityQuick(); }
+                catch { }
+            });
+
             var stopped = await Task.Run(() => AgProcess.StopIdeAsync(LogAg));
             if (!stopped)
             {
@@ -671,8 +792,19 @@ public partial class MainWindow
 
     async Task RefreshAllAgQuotasAsync(bool silent, CancellationToken ct = default, bool activeOnly = false)
     {
-        if (_isRefreshingAgQuotas) return;
+        if (_isRefreshingAgQuotas)
+        {
+            // 若用户主动点击刷新时恰逢后台静默轮询正在执行，先等待当前轮询收尾，避免手动刷新被静默吞掉
+            if (!silent && _activeAgQuotaRefreshTask != null)
+            {
+                try { await _activeAgQuotaRefreshTask; } catch { }
+            }
+            if (_isRefreshingAgQuotas) return;
+        }
+
         _isRefreshingAgQuotas = true;
+        var runTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _activeAgQuotaRefreshTask = runTcs.Task;
 
         try
         {
@@ -688,19 +820,19 @@ public partial class MainWindow
             List<Profile> targets;
             if (!silent)
             {
-                targets = _profiles.ToList();
+                targets = _profiles.OrderByDescending(p => p.IsCurrent).ToList();
             }
             else
             {
-                // 后台静默轮询降频防风控：优先刷新当前活跃账号；闲置账号前台 ≥15 分钟 / 后台 ≥30 分钟同步一次，消除同频齐刷特征
+                // 后台静默轮询：当前活跃账号 ≥45s 刷新一次；闲置账号前台 ≥15 分钟 / 后台 ≥30 分钟同步一次
                 var nowUtc = DateTime.UtcNow;
                 var idleInterval = activeOnly ? TimeSpan.FromMinutes(30) : TimeSpan.FromMinutes(15);
                 targets = _profiles.Where(p =>
                 {
                     if (!p.QuotaUpdatedAt.HasValue) return true;
                     var age = nowUtc - p.QuotaUpdatedAt.Value;
-                    return p.IsCurrent ? age >= TimeSpan.FromSeconds(50) : age >= idleInterval;
-                }).ToList();
+                    return p.IsCurrent ? age >= TimeSpan.FromSeconds(45) : age >= idleInterval;
+                }).OrderByDescending(p => p.IsCurrent).ToList();
 
                 if (targets.Count == 0)
                 {
@@ -719,7 +851,16 @@ public partial class MainWindow
                     ct.ThrowIfCancellationRequested();
                     if (staggered && idx > 0)
                         await Task.Delay(Random.Shared.Next(150, 450), ct);
-                    await AgQuotaService.RefreshQuotaAsync(p);
+                    var ok = await AgQuotaService.RefreshQuotaAsync(p);
+                    if (ok)
+                    {
+                        // 单账号拉取完成即刻增量推送主界面与悬浮窗，绝不被其他慢响应闲置账号阻塞
+                        _ = Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            p.NotifyQuotaUiChanged();
+                            _floatingWidget?.UpdateProfiles(_profiles);
+                        }));
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -757,6 +898,7 @@ public partial class MainWindow
         finally
         {
             _isRefreshingAgQuotas = false;
+            runTcs.TrySetResult(true);
         }
     }
 
