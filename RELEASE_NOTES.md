@@ -2,6 +2,22 @@
 
 # APISwitch Release Notes
 
+## APISwitch v0.3.9 Release Notes
+
+### [License · Adopted MITNC-1.0 (MIT + NO CLAUDE License)]
+• **Replaced `LICENSE` with `MITNC-1.0` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**: Adopted the official **MIT + NO CLAUDE License (MITNC-1.0)** retaining `Copyright (c) 2026 APISwitch contributors`, and updated badges and license notices across both `README.md` and `README_zh.md`.
+• **Scope Notice**: Everyone except Anthropic, PBC, its affiliates, personnel acting on its behalf, and Anthropic-operated crawlers/training/evaluation systems retains full MIT-style permissions to use, modify, distribute, and sell the Work. Independent users remain free to use APISwitch with their own chosen tools and services (Section 2(c)). Note that `MITNC-1.0` is a custom source-available license rather than an OSI-approved open-source license.
+
+### [Fixes · Weekly Quota False `100%` Glitch & 30-Minute Rollout Lockout]
+• **Same-Group Active-`5H` Contradiction Rejection**: Added `RejectStandbyWeeklyWithActive5h` in `ApplyAntiGlitchAndRolloutGuard`. Previously, an unscheduled `100% @ +7d` weekly spike slipped past the `< 90%` threshold whenever the sibling `5H` pool remained `>= 90%` (e.g., `91%` / `97%`). Now any unconfirmed jump to `>= 98.5%` is rejected immediately whenever the sibling `5H` (or non-weekly model pool) is still actively consuming (`< 99.5%`) within the prior `< 5h` cycle, and simultaneous split-Summary `5H` spikes are reverted together.
+• **Flicker-Free Snapshot Staging & `850ms` Confirmation Re-Poll**: `RefreshQuotaAsync` now parses, reconciles, and validates into a cloned snapshot before committing to the live `Profile`, preventing brief `100%` UI flashes. Any unscheduled jump to full quota not independently confirmed by `fetchAvailableModels` (including when `5H` is idle at `100%`) triggers a single read-only confirmation re-poll after `850ms`; if the re-poll falls back or fails, the spurious spike is discarded.
+• **Split-Lock Instant Release & Consecutive Rollback Escape Hatch**: Added `HasSplitWeeklyContradiction` plus in-memory rollback streak trackers (`[JsonIgnore]` fields on `Profile`). A stale `>= 98%` weekly reset paired with an ongoing `< 95%` `5H` cycle bypasses the 30-minute lockout on the very first poll; if both pools temporarily jumped full (e.g., brief tier fluctuation), 3 consecutive polls spanning `>= 2 minutes` reporting the same prior `resetTime` automatically clear the lock and restore the real cycle.
+
+### [Tests · SelfTest Regression Coverage]
+• Added 4 regression test groups in `App.SelfTest.cs` covering `5H >= 90%` isolated weekly spikes, split weekly/`5H` spikes above `90%`, instant Case B split-lock release, the 3-poll / 2-minute streak escape hatch, and unconfirmed idle-jump detection; all `--selftest` probes pass.
+
+---
+
 ## APISwitch v0.3.8 Release Notes
 
 ### [Fixes · Anti-Glitch Quota Reconciliation & Multi-Pod Rollout Guard]

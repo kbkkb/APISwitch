@@ -76,6 +76,28 @@ public class Profile : INotifyPropertyChanged
     [JsonIgnore]
     internal bool LastReconcilePulledStandbyDown { get; set; }
 
+    // Transient rollback-streak trackers (used across consecutive polls to unlock legitimate cycle restoration)
+    [JsonIgnore]
+    internal DateTime? GeminiRollbackFirstSeenAtUtc { get; set; }
+    [JsonIgnore]
+    internal string? GeminiRollbackResetRaw { get; set; }
+    [JsonIgnore]
+    internal int GeminiRollbackStrikeCount { get; set; }
+
+    [JsonIgnore]
+    internal DateTime? ThirdPartyRollbackFirstSeenAtUtc { get; set; }
+    [JsonIgnore]
+    internal string? ThirdPartyRollbackResetRaw { get; set; }
+    [JsonIgnore]
+    internal int ThirdPartyRollbackStrikeCount { get; set; }
+
+    [JsonIgnore]
+    internal DateTime? ArgonRollbackFirstSeenAtUtc { get; set; }
+    [JsonIgnore]
+    internal string? ArgonRollbackResetRaw { get; set; }
+    [JsonIgnore]
+    internal int ArgonRollbackStrikeCount { get; set; }
+
     // Per-model detailed quotas (populated by fetchAvailableModels)
     public List<AgModelQuotaInfo>? ModelQuotas
     {

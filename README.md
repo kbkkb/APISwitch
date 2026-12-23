@@ -6,7 +6,7 @@ A lightweight desktop management tool and local protocol routing gateway for 3rd
 
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)](https://github.com/kbkkb/APISwitch)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![GitHub release](https://img.shields.io/github/v/release/kbkkb/APISwitch)](https://github.com/kbkkb/APISwitch/releases)
 
 ---
@@ -156,6 +156,7 @@ dotnet build -c Release
 - [x] **Hub Sync Fix, Pool-Aware Activation & Anti-Ban Hardening (v0.3.6)**: Fixed Antigravity 2.x post-switch `503` login errors (`gemini:antigravity` bidirectional sync, `auth/aicode` scope & `language_server` cleanup), added per-pool & Free weekly-cycle skip logic with `-low` models and `"只回复1"` minimal activation, added active-first staggered polling & dynamic IDE version headers, and persisted zero-drift floating widget edge anchors across restarts.
 - [x] **USD Cost Engine, Quota Insights & Per-Account Attribution (v0.3.7)**: Added 4-dimension Pricing Center (`models.dev`, `OpenRouter`, ledger fusion & custom multipliers), Quota Deep Insights & card USD indicators, dedicated Antigravity per-account analytics with headless `--ag-hook`, modern SaaS UI overhaul with rich model hover cards, SQLite WAL fluency, and non-modal floating widget fix.
 - [x] **Anti-Glitch Quota Guard, Pure Per-Account Calibration, Portability & Widget Self-Healing (v0.3.8)**: Fixed Proto3 `0.0` omissions and `null -> "100%"` masquerades with cross-endpoint validation and 30-minute rollout rollback hysteresis; added `acctAttrVer=4` attribution healing & CLI swap guard; added weekly-exhausted `5H` hard lockouts; switched card/insights USD calibration strictly to pure per-account measured spend; added cross-device JSON account export/import; and hardened floating widget persistence, sub-2s `.pb` live sync, and 5s Win32 anti-vanish self-healing.
+- [x] **Weekly Quota Glitch Lockout Fix & MITNC-1.0 License (v0.3.9)**: Added same-group active-`5H` contradiction rejection regardless of the `< 90%` threshold, flicker-free snapshot staging with an `850ms` confirmation re-poll for unscheduled jumps to full quota, immediate split-lock release plus a 3-poll / 2-minute consecutive rollback escape hatch, and switched the repository license to **MIT + NO CLAUDE (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**.
 - [ ] **Automated Routing & Health Check**: Support automated load balancing, model routing rules, and upstream health-checked failover.
 
 ---
@@ -176,4 +177,4 @@ If you encounter issues or have suggestions for new clients and protocol adaptat
 
 ## License
 
-This project is licensed under the MIT License.
+This project is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)** — permissive MIT-style terms for everyone except Anthropic, PBC and its affiliates. Independent users remain free to use APISwitch with their own chosen tools; see [`LICENSE`](LICENSE) for the full text.

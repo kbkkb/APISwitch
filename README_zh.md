@@ -6,7 +6,7 @@
 
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows)](https://github.com/kbkkb/APISwitch)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![GitHub release](https://img.shields.io/github/v/release/kbkkb/APISwitch)](https://github.com/kbkkb/APISwitch/releases)
 
 ---
@@ -156,6 +156,7 @@ dotnet build -c Release
 - [x] **Hub 切号修复、分池快速激活与防风控加固（v0.3.6）**：修复 Antigravity 2.x 切号 `503` 未登录问题（`gemini:antigravity` 双向同步、`auth/aicode` 权限域与 `language_server` 清理），上线按配额池自动跳过与 Free 号周限额防重复触发、极简 `"只回复1"` 激活提速、动态版本号与闲置账号降频防风控及悬浮窗跨重启位置零漂移记忆。
 - [x] **四维美元计费引擎、Antigravity 配额透视与分账号统计（v0.3.7）**：上线可视化定价中心与等比美元计费、Antigravity 月度账单损耗与美元配额反推透视、分账号明细与离线 `Stop` 追踪钩子、现代 SaaS 级界面重构、模型四维单价富悬浮卡片、SQLite WAL 零卡顿优化及悬浮窗非模态防锁死修复。
 - [x] **配额防闪跳校验、纯单号实测、跨设备迁移与悬浮窗防消失守护（v0.3.8）**：修复 Proto3 `0.0` 与 `null->100%` 假满额漏洞并上线双接口交叉校验与集体重置 30 分钟防回退抑制；升级 `acctAttrVer=4` 防串号与 CLI 换绑锁；周限耗尽自动封顶 5H；改为 100% 纯单号真实消耗反推（自动剔除异地空跌）；新增跨设备 JSON 账号导出与兼容导入；实现桌面悬浮窗状态记忆、亚 2 秒 `.pb` 实时联动与 Win32 置顶防消失 5 秒自愈守护。
+- [x] **周限假满额 30 分钟误锁修复与 MITNC-1.0 协议切换（v0.3.9）**：新增不受 `< 90%` 阈值限制的同组 `5H`/周限矛盾拦截、临时快照无闪烁评估与未计划跳满 `850ms` 二次确认轮询、分裂锁首轮秒解与连续 3 次/2 分钟回退逃生通道；项目许可协议切换为 **MIT + NO CLAUDE（`MITNC-1.0`，`LicenseRef-MITNC-1.0`）**。
 - [ ] **自动化规则与路由策略**：计划支持基于模型、用量、耗时及供应商健康度的自动化负载均衡与故障转移路由。
 
 ---
@@ -176,4 +177,4 @@ dotnet build -c Release
 
 ## License
 
-本项目采用 MIT License 开源协议。
+本项目采用 **MIT + NO CLAUDE License（`MITNC-1.0`，`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）** source-available 协议：除 Anthropic, PBC 及其关联实体外，其余所有个人、开发者与企业均享有 MIT 同等的自由使用、修改、分发与商用权限；独立用户仍可自由使用本工具配合自己选用的各类客户端。详见 [`LICENSE`](LICENSE)。

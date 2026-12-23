@@ -1026,7 +1026,141 @@ public partial class App
                     cand1406.QuotaWeeklyFraction.HasValue && Math.Abs(cand1406.QuotaWeeklyFraction.Value - 0.11) < 0.01 &&
                     cand1406.Quota5hFraction.HasValue && Math.Abs(cand1406.Quota5hFraction.Value - 0.968) < 0.001;
 
-                sb.AppendLine($"ag_quota_antiglitch_probe=ok;protoZeroOk={protoZeroOk};nullUiNoMasqueradeOk={nullUiNoMasqueradeOk};glitch1127Ok={glitch1127Ok};rolloutBounce1404Ok={rolloutBounce1404Ok};trueResetAcceptedOk={trueResetAcceptedOk};normalPostResetBurnOk={normalPostResetBurnOk};caseBExpiry30mOk={caseBExpiry30mOk};legit5hResetWhileWkLowOk={legit5hResetWhileWkLowOk};splitRollout1406Ok={splitRollout1406Ok}");
+                // Test 9 (thunder1013k 16:12 复现：5H >= 0.90 时周限孤立跳满 @ +7d，旧 Case A 因 >= 0.90 漏防):
+                // prev wk=0.596958 @ +6d, 5h=0.907813 @ +4h45m; cand 返回 wk=1.0 @ +7d 与同窗 5h=0.907813 -> 必须立即拦截并保留 0.596958
+                var prevThunder1612 = new Models.Profile
+                {
+                    Email = "thunder1612@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-1),
+                    QuotaWeeklyFraction = 0.596958,
+                    QuotaWeeklyResetTime = tNow.AddDays(6).ToString("O"),
+                    Quota5hFraction = 0.907813,
+                    Quota5hResetTime = tNow.AddHours(4).AddMinutes(45).ToString("O")
+                };
+                var candThunder1612 = AgQuotaService.CloneQuotaSnapshot(prevThunder1612);
+                candThunder1612.QuotaWeeklyFraction = 1.0;
+                candThunder1612.QuotaWeeklyResetTime = tNow.AddDays(7).ToString("O");
+                var modelsThunder1612 = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-3-flash", RemainingFraction = 0.91, ResetTime = tNow.AddHours(4).AddMinutes(45).ToString("O") }
+                };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prevThunder1612, candThunder1612, modelsThunder1612, tNow);
+                bool thunder1612RejectedOk =
+                    candThunder1612.QuotaWeeklyFraction.HasValue && Math.Abs(candThunder1612.QuotaWeeklyFraction.Value - 0.596958) < 1e-6 &&
+                    candThunder1612.QuotaWeeklyResetTime == prevThunder1612.QuotaWeeklyResetTime;
+
+                // Test 10 (5H >= 0.90 时 Summary 分裂同跳 1.0，但 Models 仍处于旧 5H 窗口):
+                // prev wk=0.755667 @ +6d, 5h=0.974345 @ +2h35m; Summary wk/5h 全跳 1.0, Models 仍报告 0.97 @ +2h35m -> 同步恢复制动
+                var prevThunder1322Split = new Models.Profile
+                {
+                    Email = "thunder1322split@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-1),
+                    QuotaWeeklyFraction = 0.755667,
+                    QuotaWeeklyResetTime = tNow.AddDays(6).ToString("O"),
+                    Quota5hFraction = 0.974345,
+                    Quota5hResetTime = tNow.AddHours(2).AddMinutes(35).ToString("O")
+                };
+                var candThunder1322Split = AgQuotaService.CloneQuotaSnapshot(prevThunder1322Split);
+                candThunder1322Split.QuotaWeeklyFraction = 1.0;
+                candThunder1322Split.QuotaWeeklyResetTime = tNow.AddDays(7).ToString("O");
+                candThunder1322Split.Quota5hFraction = 1.0;
+                candThunder1322Split.Quota5hResetTime = tNow.AddHours(5).ToString("O");
+                var modelsThunder1322 = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-3-flash", RemainingFraction = 0.97, ResetTime = tNow.AddHours(2).AddMinutes(35).ToString("O") }
+                };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prevThunder1322Split, candThunder1322Split, modelsThunder1322, tNow);
+                bool split5hAbove90RejectedOk =
+                    candThunder1322Split.QuotaWeeklyFraction.HasValue && Math.Abs(candThunder1322Split.QuotaWeeklyFraction.Value - 0.755667) < 1e-6 &&
+                    candThunder1322Split.Quota5hFraction.HasValue && Math.Abs(candThunder1322Split.Quota5hFraction.Value - 0.974345) < 1e-6;
+
+                // Test 11 (Case B 分裂锁秒解：若历史已写入异常 wk=1.0 @ +7d，同时 prev5h=0.6426 且 cand5h 沿用同 5h 窗口):
+                // 官服恢复 wk=0.5277 @ +6d 时不得再锁 30 分钟，首轮即刻放行恢复！
+                var prevLockedSplit = new Models.Profile
+                {
+                    Email = "unlocksplit@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow.AddMinutes(-5),
+                    QuotaWeeklyFraction = 1.0,
+                    QuotaWeeklyResetTime = tNow.AddDays(7).ToString("O"),
+                    Quota5hFraction = 0.642575,
+                    Quota5hResetTime = tNow.AddHours(4).AddMinutes(30).ToString("O")
+                };
+                var candRecoveredReal = new Models.Profile
+                {
+                    Email = "unlocksplit@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaWeeklyFraction = 0.527651,
+                    QuotaWeeklyResetTime = tNow.AddDays(6).ToString("O"),
+                    Quota5hFraction = 0.630520,
+                    Quota5hResetTime = tNow.AddHours(4).AddMinutes(30).ToString("O")
+                };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(prevLockedSplit, candRecoveredReal, null, tNow);
+                bool caseBSplitUnlockOk =
+                    candRecoveredReal.QuotaWeeklyFraction.HasValue && Math.Abs(candRecoveredReal.QuotaWeeklyFraction.Value - 0.527651) < 1e-6;
+
+                // Test 12 (Case B 连贯回退逃生通道 + 未计划重置二次确认识别):
+                // 模拟“官服短暂双双跳 1.0（例如免费 Pro 切换），2 分钟后连续 3 次轮询一致返回 0.56 @ +6d & 0.77 @ +4h” -> 第 3 轮自动解锁恢复
+                var streakPrev = new Models.Profile
+                {
+                    Email = "streak@example.com",
+                    SubscriptionTier = "Google AI Pro",
+                    IsPaidSubscription = true,
+                    QuotaUpdatedAt = tNow,
+                    QuotaWeeklyFraction = 1.0,
+                    QuotaWeeklyResetTime = tNow.AddDays(7).ToString("O"),
+                    Quota5hFraction = 1.0,
+                    Quota5hResetTime = tNow.AddHours(5).ToString("O")
+                };
+                string stableOldWkRst = tNow.AddDays(6).ToString("O");
+                string stableOld5hRst = tNow.AddHours(4).ToString("O");
+                var p1Cand = new Models.Profile { QuotaWeeklyFraction = 0.56, QuotaWeeklyResetTime = stableOldWkRst, Quota5hFraction = 0.77, Quota5hResetTime = stableOld5hRst };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(streakPrev, p1Cand, null, tNow.AddSeconds(10));
+                bool p1Suppressed = p1Cand.QuotaWeeklyFraction == 1.0 && p1Cand.GeminiRollbackStrikeCount == 1;
+
+                p1Cand.QuotaUpdatedAt = tNow.AddMinutes(1);
+                var p2Cand = new Models.Profile { QuotaWeeklyFraction = 0.56, QuotaWeeklyResetTime = stableOldWkRst, Quota5hFraction = 0.77, Quota5hResetTime = stableOld5hRst };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(p1Cand, p2Cand, null, tNow.AddMinutes(1));
+                bool p2Suppressed = p2Cand.QuotaWeeklyFraction == 1.0 && p2Cand.GeminiRollbackStrikeCount == 2;
+
+                p2Cand.QuotaUpdatedAt = tNow.AddMinutes(2).AddSeconds(20);
+                var p3Cand = new Models.Profile { QuotaWeeklyFraction = 0.56, QuotaWeeklyResetTime = stableOldWkRst, Quota5hFraction = 0.77, Quota5hResetTime = stableOld5hRst };
+                AgQuotaService.ApplyAntiGlitchAndRolloutGuard(p2Cand, p3Cand, null, tNow.AddMinutes(2).AddSeconds(20));
+                bool p3Unlocked = p3Cand.QuotaWeeklyFraction.HasValue && Math.Abs(p3Cand.QuotaWeeklyFraction.Value - 0.56) < 1e-6 &&
+                                  p3Cand.Quota5hFraction.HasValue && Math.Abs(p3Cand.Quota5hFraction.Value - 0.77) < 1e-6 &&
+                                  p3Cand.GeminiRollbackStrikeCount == 0;
+
+                // 空闲 5H=1.0 时若 weekly 未计划跳 1.0 @ +7d（Models 无 weekly 重置），必须触发二次确认；而真实双端确认重置不触发
+                var idlePrev = new Models.Profile
+                {
+                    QuotaWeeklyFraction = 0.60,
+                    QuotaWeeklyResetTime = tNow.AddDays(5).ToString("O"),
+                    Quota5hFraction = 1.0,
+                    Quota5hResetTime = tNow.AddHours(5).ToString("O")
+                };
+                var idleJumpCand = new Models.Profile
+                {
+                    QuotaWeeklyFraction = 1.0,
+                    QuotaWeeklyResetTime = tNow.AddDays(7).ToString("O"),
+                    Quota5hFraction = 1.0,
+                    Quota5hResetTime = tNow.AddHours(5).ToString("O")
+                };
+                var idle5hOnlyModels = new List<Models.AgModelQuotaInfo>
+                {
+                    new() { ModelId = "gemini-3-flash", RemainingFraction = 1.0, ResetTime = tNow.AddHours(5).ToString("O") }
+                };
+                bool unconfirmedDetectedOk =
+                    AgQuotaService.HasUnconfirmedPrematureResetJump(idlePrev, idleJumpCand, idle5hOnlyModels, tNow) &&
+                    !AgQuotaService.HasUnconfirmedPrematureResetJump(prevBeforeReset, candTrueReset, trueResetModels, tNow) &&
+                    !AgQuotaService.HasUnconfirmedPrematureResetJump(prevWkLow5hReset, candWkLow5hReset, wkLowModels, tNow);
+
+                sb.AppendLine($"ag_quota_antiglitch_probe=ok;protoZeroOk={protoZeroOk};nullUiNoMasqueradeOk={nullUiNoMasqueradeOk};glitch1127Ok={glitch1127Ok};rolloutBounce1404Ok={rolloutBounce1404Ok};trueResetAcceptedOk={trueResetAcceptedOk};normalPostResetBurnOk={normalPostResetBurnOk};caseBExpiry30mOk={caseBExpiry30mOk};legit5hResetWhileWkLowOk={legit5hResetWhileWkLowOk};splitRollout1406Ok={splitRollout1406Ok};thunder1612RejectedOk={thunder1612RejectedOk};split5hAbove90RejectedOk={split5hAbove90RejectedOk};caseBSplitUnlockOk={caseBSplitUnlockOk};streakEscapeOk={p1Suppressed && p2Suppressed && p3Unlocked};unconfirmedDetectedOk={unconfirmedDetectedOk}");
             }
             catch (Exception ex)
             {

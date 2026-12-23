@@ -1232,31 +1232,83 @@ public static class AgQuotaService
         string? summaryJson = null;
 
         // 2. 并行拉取配额汇总（retrieveUserQuotaSummary）与逐模型明细（fetchAvailableModels），
-        //    再统一回填状态（完全单线程写 Profile，耗时减半）。
+        //    先在临时快照上解析、交叉校验与防抖评估，确认无误后再一次性回填主 Profile，避免 UI 瞬间闪屏。
         var summaryTask = FetchQuotaSummaryJsonAsync(profile, token, projectPayload);
         var modelsTask = FetchAvailableModelsDetailAsync(profile, token);
         await Task.WhenAll(summaryTask, modelsTask);
 
         var nowUtc = DateTime.UtcNow;
+        var workProfile = CloneQuotaSnapshot(profile);
         summaryJson = summaryTask.Result;
         if (!string.IsNullOrEmpty(summaryJson))
         {
-            ParseQuotaSummary(profile, summaryJson, out hasArgonGroupInSummary, nowUtc);
+            ParseQuotaSummary(workProfile, summaryJson, out hasArgonGroupInSummary, nowUtc);
             quotaGot = true;
         }
 
         var (modelQuotas, modelsJson) = modelsTask.Result;
         if (modelQuotas.Count > 0)
         {
-            profile.ModelQuotas = modelQuotas;
-            quotaGot = ReconcileQuotaWithModels(profile, modelQuotas, quotaGot, hasArgonGroupInSummary, nowUtc);
+            workProfile.ModelQuotas = modelQuotas;
+            quotaGot = ReconcileQuotaWithModels(workProfile, modelQuotas, quotaGot, hasArgonGroupInSummary, nowUtc);
         }
 
         bool guardAdjusted = false;
         if (quotaGot)
         {
-            guardAdjusted = ApplyAntiGlitchAndRolloutGuard(prevSnapshot, profile, modelQuotas, nowUtc);
+            guardAdjusted = ApplyAntiGlitchAndRolloutGuard(prevSnapshot, workProfile, modelQuotas, nowUtc);
         }
+
+        // 若未到期周期出现未计划跳满（如 >98% @ +7d）且 Models 未能独立证实，
+        // 延迟 850ms 后对 Summary 与 Models 各补发一次只读确认轮询：
+        // - 若二次确认回落至旧周期，则整轮丢弃初次脏读；
+        // - 若二次轮询失败或漏返回，保守保留 prevSnapshot 未到期有效配额，绝不凭孤立单次跳变污染本地状态与 30m 锁定。
+        if (quotaGot && HasUnconfirmedPrematureResetJump(prevSnapshot, workProfile, modelQuotas, nowUtc))
+        {
+            App.LogStartup($"AgGuard: unscheduled reset jump for {profile.Email}, waiting 850ms for confirmation re-poll");
+            await Task.Delay(850);
+
+            var confirmSummaryTask = FetchQuotaSummaryJsonAsync(profile, token, projectPayload);
+            var confirmModelsTask = FetchAvailableModelsDetailAsync(profile, token);
+            await Task.WhenAll(confirmSummaryTask, confirmModelsTask);
+
+            var confirmNowUtc = DateTime.UtcNow;
+            var confirmSummaryJson = confirmSummaryTask.Result;
+            var (confirmModelQuotas, confirmModelsJson) = confirmModelsTask.Result;
+            if (confirmModelQuotas.Count > 0)
+            {
+                modelQuotas = confirmModelQuotas;
+                modelsJson = confirmModelsJson;
+            }
+
+            if (!string.IsNullOrEmpty(confirmSummaryJson))
+            {
+                var confirmProfile = CloneQuotaSnapshot(prevSnapshot);
+                bool confirmHasArgon = false;
+                ParseQuotaSummary(confirmProfile, confirmSummaryJson, out confirmHasArgon, confirmNowUtc);
+                bool confirmQuotaGot = true;
+                if (modelQuotas.Count > 0)
+                {
+                    confirmProfile.ModelQuotas = modelQuotas;
+                    confirmQuotaGot = ReconcileQuotaWithModels(confirmProfile, modelQuotas, confirmQuotaGot, confirmHasArgon, confirmNowUtc);
+                }
+                if (confirmQuotaGot)
+                {
+                    guardAdjusted = ApplyAntiGlitchAndRolloutGuard(prevSnapshot, confirmProfile, modelQuotas, confirmNowUtc);
+                    workProfile = confirmProfile;
+                    summaryJson = confirmSummaryJson;
+                    nowUtc = confirmNowUtc;
+                    quotaGot = true;
+                }
+            }
+            else
+            {
+                RevertUnconfirmedPrematureJumps(prevSnapshot, workProfile, modelQuotas, confirmNowUtc);
+                guardAdjusted = true;
+            }
+        }
+
+        CopyEvaluatedQuotaState(workProfile, profile);
 
         if (quotaGot || modelQuotas.Count > 0)
         {
@@ -1389,7 +1441,196 @@ public static class AgQuotaService
         QuotaArgon5hResetTime = src.QuotaArgon5hResetTime,
         QuotaArgonWeeklyFraction = src.QuotaArgonWeeklyFraction,
         QuotaArgonWeeklyResetTime = src.QuotaArgonWeeklyResetTime,
+        ModelQuotas = src.ModelQuotas,
+        LastSummaryGemWeeklyStandbyPulledDown = src.LastSummaryGemWeeklyStandbyPulledDown,
+        LastSummary3pWeeklyStandbyPulledDown = src.LastSummary3pWeeklyStandbyPulledDown,
+        LastSummaryArgonWeeklyStandbyPulledDown = src.LastSummaryArgonWeeklyStandbyPulledDown,
+        LastReconcilePulledStandbyDown = src.LastReconcilePulledStandbyDown,
+        GeminiRollbackFirstSeenAtUtc = src.GeminiRollbackFirstSeenAtUtc,
+        GeminiRollbackResetRaw = src.GeminiRollbackResetRaw,
+        GeminiRollbackStrikeCount = src.GeminiRollbackStrikeCount,
+        ThirdPartyRollbackFirstSeenAtUtc = src.ThirdPartyRollbackFirstSeenAtUtc,
+        ThirdPartyRollbackResetRaw = src.ThirdPartyRollbackResetRaw,
+        ThirdPartyRollbackStrikeCount = src.ThirdPartyRollbackStrikeCount,
+        ArgonRollbackFirstSeenAtUtc = src.ArgonRollbackFirstSeenAtUtc,
+        ArgonRollbackResetRaw = src.ArgonRollbackResetRaw,
+        ArgonRollbackStrikeCount = src.ArgonRollbackStrikeCount,
     };
+
+    private static void CopyEvaluatedQuotaState(Profile src, Profile dst)
+    {
+        dst.SubscriptionTier = src.SubscriptionTier;
+        dst.Plan = src.Plan;
+        dst.IsPaidSubscription = src.IsPaidSubscription;
+        dst.Quota5hFraction = src.Quota5hFraction;
+        dst.Quota5hResetTime = src.Quota5hResetTime;
+        dst.QuotaWeeklyFraction = src.QuotaWeeklyFraction;
+        dst.QuotaWeeklyResetTime = src.QuotaWeeklyResetTime;
+        dst.Quota3p5hFraction = src.Quota3p5hFraction;
+        dst.Quota3p5hResetTime = src.Quota3p5hResetTime;
+        dst.Quota3pWeeklyFraction = src.Quota3pWeeklyFraction;
+        dst.Quota3pWeeklyResetTime = src.Quota3pWeeklyResetTime;
+        dst.QuotaArgon5hFraction = src.QuotaArgon5hFraction;
+        dst.QuotaArgon5hResetTime = src.QuotaArgon5hResetTime;
+        dst.QuotaArgonWeeklyFraction = src.QuotaArgonWeeklyFraction;
+        dst.QuotaArgonWeeklyResetTime = src.QuotaArgonWeeklyResetTime;
+        dst.ModelQuotas = src.ModelQuotas;
+        dst.LastSummaryGemWeeklyStandbyPulledDown = src.LastSummaryGemWeeklyStandbyPulledDown;
+        dst.LastSummary3pWeeklyStandbyPulledDown = src.LastSummary3pWeeklyStandbyPulledDown;
+        dst.LastSummaryArgonWeeklyStandbyPulledDown = src.LastSummaryArgonWeeklyStandbyPulledDown;
+        dst.LastReconcilePulledStandbyDown = src.LastReconcilePulledStandbyDown;
+        dst.GeminiRollbackFirstSeenAtUtc = src.GeminiRollbackFirstSeenAtUtc;
+        dst.GeminiRollbackResetRaw = src.GeminiRollbackResetRaw;
+        dst.GeminiRollbackStrikeCount = src.GeminiRollbackStrikeCount;
+        dst.ThirdPartyRollbackFirstSeenAtUtc = src.ThirdPartyRollbackFirstSeenAtUtc;
+        dst.ThirdPartyRollbackResetRaw = src.ThirdPartyRollbackResetRaw;
+        dst.ThirdPartyRollbackStrikeCount = src.ThirdPartyRollbackStrikeCount;
+        dst.ArgonRollbackFirstSeenAtUtc = src.ArgonRollbackFirstSeenAtUtc;
+        dst.ArgonRollbackResetRaw = src.ArgonRollbackResetRaw;
+        dst.ArgonRollbackStrikeCount = src.ArgonRollbackStrikeCount;
+    }
+
+    private enum ModelQuotaGroupKind { Gemini, ThirdParty, Argon }
+
+    private static bool TryClassifyModelQuota(AgModelQuotaInfo? model, out ModelQuotaGroupKind group)
+    {
+        group = ModelQuotaGroupKind.Gemini;
+        if (model == null || model.Disabled || !model.RemainingFraction.HasValue)
+            return false;
+        if (model.ModelId.StartsWith("tab_", StringComparison.OrdinalIgnoreCase) ||
+            model.ModelId.StartsWith("chat_", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (model.ModelId.Contains("argon", StringComparison.OrdinalIgnoreCase))
+        {
+            group = ModelQuotaGroupKind.Argon;
+            return true;
+        }
+        if (model.ModelId.Contains("claude", StringComparison.OrdinalIgnoreCase) ||
+            model.ModelId.Contains("gpt", StringComparison.OrdinalIgnoreCase))
+        {
+            group = ModelQuotaGroupKind.ThirdParty;
+            return true;
+        }
+        if (model.ModelId.Contains("gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            group = ModelQuotaGroupKind.Gemini;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsPrematureJumpUnconfirmedByModels(
+        double? prevFrac,
+        string? prevResetRaw,
+        double? candFrac,
+        string? candResetRaw,
+        bool isWeekly,
+        ModelQuotaGroupKind groupKind,
+        IReadOnlyList<AgModelQuotaInfo>? fetchedModels,
+        DateTime nowUtc)
+    {
+        if (!prevFrac.HasValue || prevFrac.Value >= 0.95)
+            return false;
+        if (ParseResetUtc(prevResetRaw) is not { } prevRst || prevRst <= nowUtc.AddMinutes(10))
+            return false;
+        if (!candFrac.HasValue || candFrac.Value < 0.98)
+            return false;
+        if (ParseResetUtc(candResetRaw) is not { } candRst || candRst <= prevRst.AddMinutes(30))
+            return false;
+
+        if (fetchedModels == null || fetchedModels.Count == 0)
+            return true;
+
+        bool hasMatchingResetModel = false;
+        bool hasNonWeeklyModel = false;
+        bool hasWeeklyModel = false;
+        foreach (var m in fetchedModels)
+        {
+            if (!TryClassifyModelQuota(m, out var g) || g != groupKind)
+                continue;
+            double rem = m.RemainingFraction!.Value;
+            var mRst = ParseResetUtc(m.ResetTime);
+            bool mIsBeyond5h = mRst.HasValue && (mRst.Value - nowUtc) > TimeSpan.FromHours(5.25);
+
+            if (isWeekly)
+            {
+                if (mRst.HasValue && mRst.Value > nowUtc.AddHours(24))
+                {
+                    if (rem < 0.98) return true;
+                    hasMatchingResetModel = true;
+                }
+            }
+            else if (!mIsBeyond5h)
+            {
+                hasNonWeeklyModel = true;
+                if (rem < 0.98) return true;
+                if (mRst.HasValue && mRst.Value > prevRst.AddMinutes(30))
+                    hasMatchingResetModel = true;
+            }
+            else
+            {
+                hasWeeklyModel = true;
+                if (rem >= 0.98 && mRst.HasValue && mRst.Value > prevRst.AddMinutes(30))
+                    hasMatchingResetModel = true;
+            }
+        }
+
+        if (!isWeekly && !hasNonWeeklyModel && hasWeeklyModel)
+            return false;
+
+        return !hasMatchingResetModel;
+    }
+
+    internal static bool HasUnconfirmedPrematureResetJump(
+        Profile prevSnapshot,
+        Profile candidate,
+        IReadOnlyList<AgModelQuotaInfo>? fetchedModels,
+        DateTime nowUtc) =>
+        IsPrematureJumpUnconfirmedByModels(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime, candidate.QuotaWeeklyFraction, candidate.QuotaWeeklyResetTime, true, ModelQuotaGroupKind.Gemini, fetchedModels, nowUtc) ||
+        IsPrematureJumpUnconfirmedByModels(prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime, candidate.Quota5hFraction, candidate.Quota5hResetTime, false, ModelQuotaGroupKind.Gemini, fetchedModels, nowUtc) ||
+        IsPrematureJumpUnconfirmedByModels(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime, candidate.Quota3pWeeklyFraction, candidate.Quota3pWeeklyResetTime, true, ModelQuotaGroupKind.ThirdParty, fetchedModels, nowUtc) ||
+        IsPrematureJumpUnconfirmedByModels(prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime, candidate.Quota3p5hFraction, candidate.Quota3p5hResetTime, false, ModelQuotaGroupKind.ThirdParty, fetchedModels, nowUtc) ||
+        IsPrematureJumpUnconfirmedByModels(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime, candidate.QuotaArgonWeeklyFraction, candidate.QuotaArgonWeeklyResetTime, true, ModelQuotaGroupKind.Argon, fetchedModels, nowUtc) ||
+        IsPrematureJumpUnconfirmedByModels(prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime, candidate.QuotaArgon5hFraction, candidate.QuotaArgon5hResetTime, false, ModelQuotaGroupKind.Argon, fetchedModels, nowUtc);
+
+    internal static void RevertUnconfirmedPrematureJumps(
+        Profile prevSnapshot,
+        Profile candidate,
+        IReadOnlyList<AgModelQuotaInfo>? fetchedModels,
+        DateTime nowUtc)
+    {
+        if (IsPrematureJumpUnconfirmedByModels(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime, candidate.QuotaWeeklyFraction, candidate.QuotaWeeklyResetTime, true, ModelQuotaGroupKind.Gemini, fetchedModels, nowUtc))
+        {
+            candidate.QuotaWeeklyFraction = prevSnapshot.QuotaWeeklyFraction;
+            candidate.QuotaWeeklyResetTime = prevSnapshot.QuotaWeeklyResetTime;
+        }
+        if (IsPrematureJumpUnconfirmedByModels(prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime, candidate.Quota5hFraction, candidate.Quota5hResetTime, false, ModelQuotaGroupKind.Gemini, fetchedModels, nowUtc))
+        {
+            candidate.Quota5hFraction = prevSnapshot.Quota5hFraction;
+            candidate.Quota5hResetTime = prevSnapshot.Quota5hResetTime;
+        }
+        if (IsPrematureJumpUnconfirmedByModels(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime, candidate.Quota3pWeeklyFraction, candidate.Quota3pWeeklyResetTime, true, ModelQuotaGroupKind.ThirdParty, fetchedModels, nowUtc))
+        {
+            candidate.Quota3pWeeklyFraction = prevSnapshot.Quota3pWeeklyFraction;
+            candidate.Quota3pWeeklyResetTime = prevSnapshot.Quota3pWeeklyResetTime;
+        }
+        if (IsPrematureJumpUnconfirmedByModels(prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime, candidate.Quota3p5hFraction, candidate.Quota3p5hResetTime, false, ModelQuotaGroupKind.ThirdParty, fetchedModels, nowUtc))
+        {
+            candidate.Quota3p5hFraction = prevSnapshot.Quota3p5hFraction;
+            candidate.Quota3p5hResetTime = prevSnapshot.Quota3p5hResetTime;
+        }
+        if (IsPrematureJumpUnconfirmedByModels(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime, candidate.QuotaArgonWeeklyFraction, candidate.QuotaArgonWeeklyResetTime, true, ModelQuotaGroupKind.Argon, fetchedModels, nowUtc))
+        {
+            candidate.QuotaArgonWeeklyFraction = prevSnapshot.QuotaArgonWeeklyFraction;
+            candidate.QuotaArgonWeeklyResetTime = prevSnapshot.QuotaArgonWeeklyResetTime;
+        }
+        if (IsPrematureJumpUnconfirmedByModels(prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime, candidate.QuotaArgon5hFraction, candidate.QuotaArgon5hResetTime, false, ModelQuotaGroupKind.Argon, fetchedModels, nowUtc))
+        {
+            candidate.QuotaArgon5hFraction = prevSnapshot.QuotaArgon5hFraction;
+            candidate.QuotaArgon5hResetTime = prevSnapshot.QuotaArgon5hResetTime;
+        }
+    }
 
     static double? AlignIfMatchingWindow(double? currentFraction, string? currentResetRaw, DateTime? modelResetUtc, double modelRemaining)
     {
@@ -1614,54 +1855,66 @@ public static class AgQuotaService
 
         bool changed = false;
 
+        // 继承上一快照的连贯回退计数，保证无论是 Clone 还是全新构造的 candidate 都能延续计数轨迹
+        candidate.GeminiRollbackFirstSeenAtUtc = prevSnapshot.GeminiRollbackFirstSeenAtUtc;
+        candidate.GeminiRollbackResetRaw = prevSnapshot.GeminiRollbackResetRaw;
+        candidate.GeminiRollbackStrikeCount = prevSnapshot.GeminiRollbackStrikeCount;
+        candidate.ThirdPartyRollbackFirstSeenAtUtc = prevSnapshot.ThirdPartyRollbackFirstSeenAtUtc;
+        candidate.ThirdPartyRollbackResetRaw = prevSnapshot.ThirdPartyRollbackResetRaw;
+        candidate.ThirdPartyRollbackStrikeCount = prevSnapshot.ThirdPartyRollbackStrikeCount;
+        candidate.ArgonRollbackFirstSeenAtUtc = prevSnapshot.ArgonRollbackFirstSeenAtUtc;
+        candidate.ArgonRollbackResetRaw = prevSnapshot.ArgonRollbackResetRaw;
+        candidate.ArgonRollbackStrikeCount = prevSnapshot.ArgonRollbackStrikeCount;
+
         double? minGemFrac = null, minGemWeeklyFrac = null, minGem5hFrac = null, minGemNonWeeklyFrac = null;
         double? min3pFrac = null, min3pWeeklyFrac = null, min3p5hFrac = null, min3pNonWeeklyFrac = null;
         double? minArgonFrac = null, minArgonWeeklyFrac = null, minArgon5hFrac = null, minArgonNonWeeklyFrac = null;
+        DateTime? minGemNonWeeklyRst = null, min3pNonWeeklyRst = null, minArgonNonWeeklyRst = null;
 
         static void MinVal(ref double? cur, double v)
         {
             if (!cur.HasValue || v < cur.Value) cur = v;
         }
 
+        static void MinValWithReset(ref double? cur, ref DateTime? curRst, double v, DateTime? rst)
+        {
+            if (!cur.HasValue || v < cur.Value)
+            {
+                cur = v;
+                curRst = rst;
+            }
+        }
+
         if (fetchedModels != null)
         {
             foreach (var m in fetchedModels)
             {
-                if (m == null || m.Disabled || !m.RemainingFraction.HasValue) continue;
-                if (m.ModelId.StartsWith("tab_", StringComparison.OrdinalIgnoreCase) ||
-                    m.ModelId.StartsWith("chat_", StringComparison.OrdinalIgnoreCase))
-                    continue;
+                if (!TryClassifyModelQuota(m, out var groupKind)) continue;
 
-                bool isArgon = m.ModelId.Contains("argon", StringComparison.OrdinalIgnoreCase);
-                bool is3p = !isArgon && (m.ModelId.Contains("claude", StringComparison.OrdinalIgnoreCase) ||
-                                         m.ModelId.Contains("gpt", StringComparison.OrdinalIgnoreCase));
-                bool isGemini = !isArgon && !is3p && m.ModelId.Contains("gemini", StringComparison.OrdinalIgnoreCase);
-                if (!isArgon && !is3p && !isGemini) continue;
-
-                double rem = m.RemainingFraction.Value;
+                double rem = m.RemainingFraction!.Value;
                 var mRst = ParseResetUtc(m.ResetTime);
                 bool isBeyond5h = mRst.HasValue && (mRst.Value - nowUtc) > TimeSpan.FromHours(5.25);
                 bool isWithin5h = mRst.HasValue && mRst.Value > nowUtc.AddMinutes(-5) && (mRst.Value - nowUtc) <= TimeSpan.FromHours(5.25);
 
-                if (isArgon)
+                if (groupKind == ModelQuotaGroupKind.Argon)
                 {
                     MinVal(ref minArgonFrac, rem);
                     if (isBeyond5h) MinVal(ref minArgonWeeklyFrac, rem);
-                    else MinVal(ref minArgonNonWeeklyFrac, rem);
+                    else MinValWithReset(ref minArgonNonWeeklyFrac, ref minArgonNonWeeklyRst, rem, mRst);
                     if (isWithin5h) MinVal(ref minArgon5hFrac, rem);
                 }
-                else if (is3p)
+                else if (groupKind == ModelQuotaGroupKind.ThirdParty)
                 {
                     MinVal(ref min3pFrac, rem);
                     if (isBeyond5h) MinVal(ref min3pWeeklyFrac, rem);
-                    else MinVal(ref min3pNonWeeklyFrac, rem);
+                    else MinValWithReset(ref min3pNonWeeklyFrac, ref min3pNonWeeklyRst, rem, mRst);
                     if (isWithin5h) MinVal(ref min3p5hFrac, rem);
                 }
                 else
                 {
                     MinVal(ref minGemFrac, rem);
                     if (isBeyond5h) MinVal(ref minGemWeeklyFrac, rem);
-                    else MinVal(ref minGemNonWeeklyFrac, rem);
+                    else MinValWithReset(ref minGemNonWeeklyFrac, ref minGemNonWeeklyRst, rem, mRst);
                     if (isWithin5h) MinVal(ref minGem5hFrac, rem);
                 }
             }
@@ -1707,12 +1960,84 @@ public static class AgQuotaService
             return false;
         }
 
+        // 同组 5H 未重设矛盾校验：当未到期周限突然跳至 >= 98.5%（resetTime 向后顺延 > 30m）且 Models 未证明周限重置，
+        // 而同组 5H 仍在旧周期内活跃消耗 (< 99.5%，例如 0.908/0.974 >= 0.90 导致通用 <0.90 阈值漏防)，绝不可能是全新 100% 周限，直接拒收。
+        bool RejectStandbyWeeklyWithActive5h(
+            double? prevWkFrac,
+            string? prevWkResetRaw,
+            ref double? candWkFrac,
+            ref string? candWkResetRaw,
+            double? modelWeeklyMinFrac,
+            double? prev5hFrac,
+            string? prev5hResetRaw,
+            double? cand5hFrac,
+            string? cand5hResetRaw,
+            double? poolNonWeeklyMinFrac,
+            DateTime? poolNonWeeklyMinResetUtc)
+        {
+            if (!prevWkFrac.HasValue || prevWkFrac.Value >= 0.95)
+                return false;
+            if (ParseResetUtc(prevWkResetRaw) is not { } prevWkRst || prevWkRst <= nowUtc.AddMinutes(10))
+                return false;
+            if (!candWkFrac.HasValue || candWkFrac.Value < 0.985)
+                return false;
+            if (ParseResetUtc(candWkResetRaw) is not { } candWkRst || candWkRst <= prevWkRst.AddMinutes(30))
+                return false;
+            if (modelWeeklyMinFrac.HasValue && modelWeeklyMinFrac.Value >= 0.98)
+                return false;
+
+            bool cand5hUsed = cand5hFrac.HasValue && cand5hFrac.Value < 0.995;
+            double? active5hFrac = cand5hUsed ? cand5hFrac : poolNonWeeklyMinFrac;
+            if (!active5hFrac.HasValue || active5hFrac.Value >= 0.995)
+                return false;
+
+            var active5hRst = cand5hUsed
+                ? ParseResetUtc(cand5hResetRaw)
+                : (poolNonWeeklyMinResetUtc ?? ParseResetUtc(cand5hResetRaw));
+            bool active5hIsOldCycle = false;
+            if (active5hRst.HasValue)
+            {
+                if (active5hRst.Value > nowUtc.AddMinutes(-5) &&
+                    active5hRst.Value < nowUtc + TimeSpan.FromHours(5) - TimeSpan.FromMinutes(10))
+                {
+                    active5hIsOldCycle = true;
+                }
+                else if (ParseResetUtc(prev5hResetRaw) is { } p5Rst &&
+                         Math.Abs((active5hRst.Value - p5Rst).TotalMinutes) <= 10)
+                {
+                    active5hIsOldCycle = true;
+                }
+            }
+            else if (prev5hFrac.HasValue && prev5hFrac.Value < 0.995)
+            {
+                active5hIsOldCycle = true;
+            }
+
+            if (!active5hIsOldCycle)
+                return false;
+
+            candWkFrac = prevWkFrac.Value;
+            candWkResetRaw = prevWkResetRaw;
+            changed = true;
+            return true;
+        }
+
         // Case A: Gemini / 3P / Argon
         // 注意：5h 桶仅以非周限模型（!isBeyond5h）做直接跨端点否决，避免周限 < 90% 时误杀合法的 5h 单桶重置；
-        //       当周限本身在本轮 Summary 中虚假跳至待机 1.0 且被 FetchModels 否决（含已被 Reconcile 拉低）时，同步拦截同源分裂 Summary 的 5h 假 100%。
+        //       当周限本身在本轮 Summary 中虚假跳至待机 1.0 且被 FetchModels 否决（含已被 Reconcile 拉低或同组 5H 仍在旧周期）时，同步拦截同源分裂 Summary 的 5h 假 100%。
         double? gemWkAlign = minGemWeeklyFrac ?? (!(prevSnapshot.Quota5hFraction.HasValue && prevSnapshot.Quota5hFraction.Value < 0.90) ? minGemFrac : null);
         double? gWkF = candidate.QuotaWeeklyFraction; string? gWkR = candidate.QuotaWeeklyResetTime;
         bool gemWkPrematureRejected = RejectPrematureJump(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime, ref gWkF, ref gWkR, minGemFrac, gemWkAlign);
+        if (!gemWkPrematureRejected)
+        {
+            gemWkPrematureRejected = RejectStandbyWeeklyWithActive5h(
+                prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime,
+                ref gWkF, ref gWkR,
+                minGemWeeklyFrac,
+                prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime,
+                candidate.Quota5hFraction, candidate.Quota5hResetTime,
+                minGemNonWeeklyFrac, minGemNonWeeklyRst);
+        }
         candidate.QuotaWeeklyFraction = gWkF; candidate.QuotaWeeklyResetTime = gWkR;
 
         bool gemWkSplitSummaryDisagreed = gemWkPrematureRejected ||
@@ -1738,6 +2063,16 @@ public static class AgQuotaService
         double? p3WkAlign = min3pWeeklyFrac ?? (!(prevSnapshot.Quota3p5hFraction.HasValue && prevSnapshot.Quota3p5hFraction.Value < 0.90) ? min3pFrac : null);
         double? pWkF = candidate.Quota3pWeeklyFraction; string? pWkR = candidate.Quota3pWeeklyResetTime;
         bool p3WkPrematureRejected = RejectPrematureJump(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime, ref pWkF, ref pWkR, min3pFrac, p3WkAlign);
+        if (!p3WkPrematureRejected)
+        {
+            p3WkPrematureRejected = RejectStandbyWeeklyWithActive5h(
+                prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime,
+                ref pWkF, ref pWkR,
+                min3pWeeklyFrac,
+                prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime,
+                candidate.Quota3p5hFraction, candidate.Quota3p5hResetTime,
+                min3pNonWeeklyFrac, min3pNonWeeklyRst);
+        }
         candidate.Quota3pWeeklyFraction = pWkF; candidate.Quota3pWeeklyResetTime = pWkR;
 
         bool p3WkSplitSummaryDisagreed = p3WkPrematureRejected ||
@@ -1763,6 +2098,16 @@ public static class AgQuotaService
         double? argWkAlign = minArgonWeeklyFrac ?? (!(prevSnapshot.QuotaArgon5hFraction.HasValue && prevSnapshot.QuotaArgon5hFraction.Value < 0.90) ? minArgonFrac : null);
         double? aWkF = candidate.QuotaArgonWeeklyFraction; string? aWkR = candidate.QuotaArgonWeeklyResetTime;
         bool argWkPrematureRejected = RejectPrematureJump(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime, ref aWkF, ref aWkR, minArgonFrac, argWkAlign);
+        if (!argWkPrematureRejected)
+        {
+            argWkPrematureRejected = RejectStandbyWeeklyWithActive5h(
+                prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime,
+                ref aWkF, ref aWkR,
+                minArgonWeeklyFrac,
+                prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime,
+                candidate.QuotaArgon5hFraction, candidate.QuotaArgon5hResetTime,
+                minArgonNonWeeklyFrac, minArgonNonWeeklyRst);
+        }
         candidate.QuotaArgonWeeklyFraction = aWkF; candidate.QuotaArgonWeeklyResetTime = aWkR;
 
         bool argWkSplitSummaryDisagreed = argWkPrematureRejected ||
@@ -1787,62 +2132,151 @@ public static class AgQuotaService
 
         // Case B: 重置确认后 30 分钟内抑制滞后副本（resetTime 向过去倒退 > 30m）的脏读回跳；
         // 同时以 (prevRst - windowDuration) >= nowUtc - 30m 锚定不可变重置纪元起点，防止轮询刷新 QuotaUpdatedAt 造成窗口无限顺延锁死。
+        // 额外破除误锁机制：
+        // 1) 若 prevWk >= 0.98（声称刚重置）而同组 prev5h < 0.95 且 cand5h 延续同一 <5h 窗口，则 prevWk 属异常单桶跳满，立即解锁放行；
+        // 2) 若连续 >= 3 次刷新且跨越 >= 2 分钟一致返回同一旧 resetTime，说明官服已确实回落/恢复原周期（如短暂降级恢复），解除 30m 锁定。
         bool prevRecentlyConfirmed = prevSnapshot.QuotaUpdatedAt.HasValue &&
                                      prevSnapshot.QuotaUpdatedAt.Value.ToUniversalTime() >= nowUtc.AddMinutes(-30);
         if (prevRecentlyConfirmed)
         {
+            bool HasSplitWeeklyContradiction(
+                double? prevWkFrac,
+                double? prev5hFrac,
+                string? prev5hResetRaw,
+                double? cand5hFrac,
+                string? cand5hResetRaw)
+            {
+                if (!prevWkFrac.HasValue || prevWkFrac.Value < 0.98)
+                    return false;
+                if (!prev5hFrac.HasValue || prev5hFrac.Value >= 0.95)
+                    return false;
+                if (ParseResetUtc(prev5hResetRaw) is not { } p5u || p5u <= nowUtc)
+                    return false;
+                return cand5hFrac.HasValue && cand5hFrac.Value < 0.95 &&
+                       ParseResetUtc(cand5hResetRaw) is { } c5u &&
+                       Math.Abs((c5u - p5u).TotalMinutes) <= 10;
+            }
+
+            static void ResetRollbackStreak(
+                bool trackStreak,
+                ref DateTime? firstSeenUtc,
+                ref string? trackedResetRaw,
+                ref int strikeCount)
+            {
+                if (!trackStreak) return;
+                firstSeenUtc = null;
+                trackedResetRaw = null;
+                strikeCount = 0;
+            }
+
             bool SuppressStaleRollback(
                 double? prevFrac,
                 string? prevResetRaw,
                 TimeSpan windowDuration,
                 ref double? candFrac,
                 ref string? candResetRaw,
-                bool siblingWeeklyRolledBack = false)
+                ref DateTime? firstSeenUtc,
+                ref string? trackedResetRaw,
+                ref int strikeCount,
+                bool trackStreak,
+                bool bypassWeeklyLock,
+                bool siblingWeeklyRolledBack,
+                out bool unlockedByStreak)
             {
-                if (!prevFrac.HasValue || prevFrac.Value < 0.95)
+                unlockedByStreak = false;
+
+                if (bypassWeeklyLock || !prevFrac.HasValue || prevFrac.Value < 0.95)
+                {
+                    ResetRollbackStreak(trackStreak, ref firstSeenUtc, ref trackedResetRaw, ref strikeCount);
                     return false;
-                if (ParseResetUtc(prevResetRaw) is not { } prevRst)
+                }
+                if (ParseResetUtc(prevResetRaw) is not { } prevRst || (prevRst - windowDuration) < nowUtc.AddMinutes(-30))
+                {
+                    ResetRollbackStreak(trackStreak, ref firstSeenUtc, ref trackedResetRaw, ref strikeCount);
                     return false;
-                if ((prevRst - windowDuration) < nowUtc.AddMinutes(-30))
-                    return false;
+                }
                 if (!candFrac.HasValue || ParseResetUtc(candResetRaw) is not { } candRst)
+                {
+                    ResetRollbackStreak(trackStreak, ref firstSeenUtc, ref trackedResetRaw, ref strikeCount);
                     return false;
+                }
 
                 double minDrop = siblingWeeklyRolledBack ? 0.005 : 0.08;
                 if (candFrac.Value < prevFrac.Value - minDrop &&
                     candRst < prevRst.AddMinutes(-30))
                 {
+                    if (trackStreak)
+                    {
+                        bool sameTrackedEpoch = ParseResetUtc(trackedResetRaw) is { } prevTrackedRst &&
+                                                Math.Abs((candRst - prevTrackedRst).TotalMinutes) <= 10;
+                        if (sameTrackedEpoch)
+                        {
+                            strikeCount++;
+                        }
+                        else
+                        {
+                            firstSeenUtc = nowUtc;
+                            trackedResetRaw = candResetRaw;
+                            strikeCount = 1;
+                        }
+
+                        if (strikeCount >= 3 && firstSeenUtc.HasValue && (nowUtc - firstSeenUtc.Value) >= TimeSpan.FromMinutes(2))
+                        {
+                            ResetRollbackStreak(true, ref firstSeenUtc, ref trackedResetRaw, ref strikeCount);
+                            unlockedByStreak = true;
+                            return false;
+                        }
+                    }
+
                     candFrac = prevFrac;
                     candResetRaw = prevResetRaw;
                     changed = true;
                     return true;
                 }
+
+                ResetRollbackStreak(trackStreak, ref firstSeenUtc, ref trackedResetRaw, ref strikeCount);
                 return false;
             }
 
+            DateTime? gf = candidate.GeminiRollbackFirstSeenAtUtc; string? gr = candidate.GeminiRollbackResetRaw; int gs = candidate.GeminiRollbackStrikeCount;
+            bool gemSplitBypass = HasSplitWeeklyContradiction(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime, candidate.Quota5hFraction, candidate.Quota5hResetTime);
             gWkF = candidate.QuotaWeeklyFraction; gWkR = candidate.QuotaWeeklyResetTime;
-            bool gemWkRolledBack = SuppressStaleRollback(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime, TimeSpan.FromDays(7), ref gWkF, ref gWkR);
+            bool gemWkRolledBack = SuppressStaleRollback(prevSnapshot.QuotaWeeklyFraction, prevSnapshot.QuotaWeeklyResetTime, TimeSpan.FromDays(7), ref gWkF, ref gWkR, ref gf, ref gr, ref gs, trackStreak: true, bypassWeeklyLock: gemSplitBypass, siblingWeeklyRolledBack: false, out bool gemUnlockedByStreak);
             candidate.QuotaWeeklyFraction = gWkF; candidate.QuotaWeeklyResetTime = gWkR;
+            candidate.GeminiRollbackFirstSeenAtUtc = gf; candidate.GeminiRollbackResetRaw = gr; candidate.GeminiRollbackStrikeCount = gs;
 
+            DateTime? dummyD = null; string? dummyS = null; int dummyI = 0;
             g5F = candidate.Quota5hFraction; g5R = candidate.Quota5hResetTime;
-            SuppressStaleRollback(prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime, TimeSpan.FromHours(5), ref g5F, ref g5R, gemWkRolledBack);
+            SuppressStaleRollback(prevSnapshot.Quota5hFraction, prevSnapshot.Quota5hResetTime, TimeSpan.FromHours(5), ref g5F, ref g5R, ref dummyD, ref dummyS, ref dummyI, trackStreak: false, bypassWeeklyLock: gemSplitBypass || gemUnlockedByStreak, siblingWeeklyRolledBack: gemWkRolledBack, out _);
             candidate.Quota5hFraction = g5F; candidate.Quota5hResetTime = g5R;
 
+            DateTime? pf = candidate.ThirdPartyRollbackFirstSeenAtUtc; string? pr = candidate.ThirdPartyRollbackResetRaw; int ps = candidate.ThirdPartyRollbackStrikeCount;
+            bool p3SplitBypass = HasSplitWeeklyContradiction(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime, candidate.Quota3p5hFraction, candidate.Quota3p5hResetTime);
             pWkF = candidate.Quota3pWeeklyFraction; pWkR = candidate.Quota3pWeeklyResetTime;
-            bool p3WkRolledBack = SuppressStaleRollback(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime, TimeSpan.FromDays(7), ref pWkF, ref pWkR);
+            bool p3WkRolledBack = SuppressStaleRollback(prevSnapshot.Quota3pWeeklyFraction, prevSnapshot.Quota3pWeeklyResetTime, TimeSpan.FromDays(7), ref pWkF, ref pWkR, ref pf, ref pr, ref ps, trackStreak: true, bypassWeeklyLock: p3SplitBypass, siblingWeeklyRolledBack: false, out bool p3UnlockedByStreak);
             candidate.Quota3pWeeklyFraction = pWkF; candidate.Quota3pWeeklyResetTime = pWkR;
+            candidate.ThirdPartyRollbackFirstSeenAtUtc = pf; candidate.ThirdPartyRollbackResetRaw = pr; candidate.ThirdPartyRollbackStrikeCount = ps;
 
             p5F = candidate.Quota3p5hFraction; p5R = candidate.Quota3p5hResetTime;
-            SuppressStaleRollback(prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime, TimeSpan.FromHours(5), ref p5F, ref p5R, p3WkRolledBack);
+            SuppressStaleRollback(prevSnapshot.Quota3p5hFraction, prevSnapshot.Quota3p5hResetTime, TimeSpan.FromHours(5), ref p5F, ref p5R, ref dummyD, ref dummyS, ref dummyI, trackStreak: false, bypassWeeklyLock: p3SplitBypass || p3UnlockedByStreak, siblingWeeklyRolledBack: p3WkRolledBack, out _);
             candidate.Quota3p5hFraction = p5F; candidate.Quota3p5hResetTime = p5R;
 
+            DateTime? af = candidate.ArgonRollbackFirstSeenAtUtc; string? ar = candidate.ArgonRollbackResetRaw; int argStrikes = candidate.ArgonRollbackStrikeCount;
+            bool argSplitBypass = HasSplitWeeklyContradiction(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime, candidate.QuotaArgon5hFraction, candidate.QuotaArgon5hResetTime);
             aWkF = candidate.QuotaArgonWeeklyFraction; aWkR = candidate.QuotaArgonWeeklyResetTime;
-            bool argWkRolledBack = SuppressStaleRollback(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime, TimeSpan.FromDays(7), ref aWkF, ref aWkR);
+            bool argWkRolledBack = SuppressStaleRollback(prevSnapshot.QuotaArgonWeeklyFraction, prevSnapshot.QuotaArgonWeeklyResetTime, TimeSpan.FromDays(7), ref aWkF, ref aWkR, ref af, ref ar, ref argStrikes, trackStreak: true, bypassWeeklyLock: argSplitBypass, siblingWeeklyRolledBack: false, out bool argUnlockedByStreak);
             candidate.QuotaArgonWeeklyFraction = aWkF; candidate.QuotaArgonWeeklyResetTime = aWkR;
+            candidate.ArgonRollbackFirstSeenAtUtc = af; candidate.ArgonRollbackResetRaw = ar; candidate.ArgonRollbackStrikeCount = argStrikes;
 
             a5F = candidate.QuotaArgon5hFraction; a5R = candidate.QuotaArgon5hResetTime;
-            SuppressStaleRollback(prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime, TimeSpan.FromHours(5), ref a5F, ref a5R, argWkRolledBack);
+            SuppressStaleRollback(prevSnapshot.QuotaArgon5hFraction, prevSnapshot.QuotaArgon5hResetTime, TimeSpan.FromHours(5), ref a5F, ref a5R, ref dummyD, ref dummyS, ref dummyI, trackStreak: false, bypassWeeklyLock: argSplitBypass || argUnlockedByStreak, siblingWeeklyRolledBack: argWkRolledBack, out _);
             candidate.QuotaArgon5hFraction = a5F; candidate.QuotaArgon5hResetTime = a5R;
+        }
+        else
+        {
+            candidate.GeminiRollbackFirstSeenAtUtc = null; candidate.GeminiRollbackResetRaw = null; candidate.GeminiRollbackStrikeCount = 0;
+            candidate.ThirdPartyRollbackFirstSeenAtUtc = null; candidate.ThirdPartyRollbackResetRaw = null; candidate.ThirdPartyRollbackStrikeCount = 0;
+            candidate.ArgonRollbackFirstSeenAtUtc = null; candidate.ArgonRollbackResetRaw = null; candidate.ArgonRollbackStrikeCount = 0;
         }
 
         return changed;
